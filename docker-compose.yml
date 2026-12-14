@@ -1,0 +1,38 @@
+name: jflancont
+services:
+  jflancont:
+    image: ghcr.io/farmergamer34yt/jflancont:latest
+    container_name: jflancont
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      - PORT=47291
+    volumes:
+      - type: bind
+        source: /DATA/AppData/jflancont/data
+        target: /data
+    x-casaos:
+      envs:
+        - container: PORT
+          description:
+            en_us: Web UI Port
+      volumes:
+        - container: /data
+          description:
+            en_us: Saved network devices JSON storage
+
+x-casaos:
+  architectures:
+    - amd64
+  main: jflancont
+  title:
+    en_us: JFLanCont
+  tagline:
+    en_us: Wake, shut down, and send commands to PCs on your network
+  description:
+    en_us: A lightweight web dashboard to manage Windows and Linux PCs over LAN using Wake-on-LAN and SSH.
+  category: Utilities
+  author: Farmergamer34yt
+  port_map: "47291"
+  scheme: http
+  index: /
