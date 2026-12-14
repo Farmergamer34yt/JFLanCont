@@ -33,6 +33,7 @@ x-casaos:
     en_us: A lightweight web dashboard to manage Windows and Linux PCs over LAN using Wake-on-LAN and SSH.
   category: Utilities
   author: Farmergamer34yt
+  icon: https://raw.githubusercontent.com/Farmergamer34yt/JFLanCont/main/icon.png
   port_map: "47291"
   scheme: http
   index: /
