@@ -1,7 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
 import queue
+import re
 import socket
 import threading
 import time
@@ -11,45 +13,52 @@ import paramiko
 from wakeonlan import send_magic_packet
 
 app = Flask(__name__)
-DATA_DIR = "/data"
+DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DATA_FILE = os.path.join(DATA_DIR, "devices.json")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 PORT = int(os.environ.get("PORT", 47291))
 
-DEFAULT_SETTINGS = {
-    "refresh_seconds": 15,
-    "default_ssh_port": 22,
-    "term_font_size": 14,
-    "custom_snippets": [
-        {"id": "snip1", "label": "Ollama Pull …", "cmd": "ollama pull ", "mode": "fill", "os": "all"},
-        {"id": "snip2", "label": "Ollama Run …", "cmd": "ollama run ", "mode": "fill", "os": "all"},
-        {"id": "snip3", "label": "Ollama RM …", "cmd": "ollama rm ", "mode": "fill", "os": "all"},
-        {"id": "snip4", "label": "Taskkill …", "cmd": "taskkill /F /IM ", "mode": "fill", "os": "windows"},
-        {"id": "snip5", "label": "Docker Logs …", "cmd": "docker logs -f --tail 50 ", "mode": "fill", "os": "linux"},
-        {"id": "snip6", "label": "GPU Status", "cmd": "nvidia-smi", "mode": "run", "os": "all"},
-        {"id": "snip7", "label": "Ollama PS", "cmd": "ollama ps", "mode": "run", "os": "all"},
-        {"id": "snip8", "label": "Ollama List", "cmd": "ollama list", "mode": "run", "os": "all"},
-    ],
-}
-
+DATA_LOCK = threading.Lock()
 TERM_SESSIONS = {}
 TERM_LOCK = threading.Lock()
 
+DEFAULT_SETTINGS = {
+    "refresh_seconds": 15,
+    "metrics_seconds": 20,
+    "default_ssh_port": 22,
+    "term_font_size": 14,
+    "custom_snippets": [
+        {"id": "snip1", "label": "System Uptime", "cmd": "uptime", "mode": "run", "os": "linux"},
+        {"id": "snip2", "label": "Disk Usage", "cmd": "df -h", "mode": "run", "os": "linux"},
+        {"id": "snip3", "label": "Docker PS", "cmd": "docker ps --format \"table {{.Names}}\\t{{.Status}}\\t{{.Ports}}\"", "mode": "run", "os": "linux"},
+        {"id": "snip4", "label": "Docker Logs …", "cmd": "docker logs -f --tail 50 ", "mode": "fill", "os": "linux"},
+        {"id": "snip5", "label": "Top Processes", "cmd": "powershell -Command \"Get-Process | Sort-Object CPU -Desc | Select-Object -First 10 Name,Id,CPU,WorkingSet | Format-Table -AutoSize\"", "mode": "run", "os": "windows"},
+        {"id": "snip6", "label": "Taskkill …", "cmd": "taskkill /F /IM ", "mode": "fill", "os": "windows"},
+        {"id": "snip7", "label": "Network Ports", "cmd": "netstat -ano", "mode": "run", "os": "windows"},
+        {"id": "snip8", "label": "GPU Status", "cmd": "nvidia-smi", "mode": "run", "os": "all"},
+        {"id": "snip9", "label": "Ping Host …", "cmd": "ping ", "mode": "fill", "os": "all"},
+    ],
+}
+
 
 def load_json(path, default):
-    if not os.path.exists(path):
-        return default
-    try:
-        with open(path, "r") as f:
-            return json.load(f)
-    except Exception:
-        return default
+    with DATA_LOCK:
+        if not os.path.exists(path):
+            return default
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return default
 
 
 def save_json(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
+    with DATA_LOCK:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp_path = f"{path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp_path, path)
 
 
 def load_devices():
@@ -63,7 +72,10 @@ def save_devices(devices):
 def load_settings():
     saved = load_json(SETTINGS_FILE, {})
     merged = dict(DEFAULT_SETTINGS)
-    merged.update(saved)
+    if isinstance(saved, dict):
+        merged.update(saved)
+    if not isinstance(merged.get("custom_snippets"), list):
+        merged["custom_snippets"] = list(DEFAULT_SETTINGS["custom_snippets"])
     return merged
 
 
@@ -74,7 +86,7 @@ def save_settings(settings):
 def probe_node(ip, port=22, timeout=0.8):
     start = time.perf_counter()
     try:
-        with socket.create_connection((ip, port), timeout=timeout):
+        with socket.create_connection((ip, int(port)), timeout=timeout):
             ms = round((time.perf_counter() - start) * 1000, 1)
             return True, ms
     except OSError:
@@ -88,17 +100,19 @@ def get_ssh_client(device, timeout=8):
         hostname=device["ip"],
         port=int(device.get("ssh_port", 22)),
         username=device["ssh_user"],
-        password=device["ssh_pass"],
+        password=device.get("ssh_pass", ""),
         timeout=timeout,
+        allow_agent=False,
+        look_for_keys=False,
     )
     return client
 
 
-def run_ssh(device, command):
+def run_ssh(device, command, timeout=30):
     client = None
     try:
         client = get_ssh_client(device, timeout=6)
-        _, stdout, stderr = client.exec_command(command, timeout=30)
+        _, stdout, stderr = client.exec_command(command, timeout=timeout)
         out = stdout.read().decode("utf-8", errors="replace").strip()
         err = stderr.read().decode("utf-8", errors="replace").strip()
         return {"ok": True, "stdout": out, "stderr": err}
@@ -107,6 +121,64 @@ def run_ssh(device, command):
     finally:
         if client:
             client.close()
+
+
+def fetch_node_metrics(device):
+    """Collect lightweight live telemetry (CPU, RAM, Disk, Uptime) over SSH."""
+    os_type = (device.get("os") or "linux").lower()
+    if os_type == "windows":
+        ps_cmd = (
+            "powershell -NoProfile -Command \""
+            "$cpu=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; "
+            "$os=Get-CimInstance Win32_OperatingSystem; "
+            "$ramPct=[math]::Round((($os.TotalVisibleMemorySize-$os.FreePhysicalMemory)/$os.TotalVisibleMemorySize)*100,1); "
+            "$ramUsed=[math]::Round(($os.TotalVisibleMemorySize-$os.FreePhysicalMemory)/1048576,1); "
+            "$ramTot=[math]::Round($os.TotalVisibleMemorySize/1048576,1); "
+            "$d=Get-CimInstance Win32_LogicalDisk -Filter 'DeviceID=\\\"C:\\\"'; "
+            "$diskPct=if($d){[math]::Round((($d.Size-$d.FreeSpace)/$d.Size)*100,1)}else{0}; "
+            "$up=(Get-Date)-$os.LastBootUpTime; "
+            "$upStr='{0}d {1}h {2}m' -f $up.Days,$up.Hours,$up.Minutes; "
+            "@{cpu=$cpu;ram_pct=$ramPct;ram_used=$ramUsed;ram_total=$ramTot;disk_pct=$diskPct;uptime=$upStr} | ConvertTo-Json -Compress\""
+        )
+        res = run_ssh(device, ps_cmd, timeout=8)
+        if not res["ok"]:
+            return {"ok": False, "error": res.get("error", "SSH error")}
+        try:
+            data = json.loads(res["stdout"].splitlines()[-1])
+            return {
+                "ok": True,
+                "cpu": round(float(data.get("cpu") or 0), 1),
+                "ram_pct": round(float(data.get("ram_pct") or 0), 1),
+                "ram_text": f"{data.get('ram_used', 0)} / {data.get('ram_total', 0)} GB",
+                "disk_pct": round(float(data.get("disk_pct") or 0), 1),
+                "uptime": data.get("uptime", "—"),
+            }
+        except Exception as e:
+            return {"ok": False, "error": f"Parse error: {e}"}
+    else:
+        sh_cmd = (
+            "sh -c '"
+            "CPU=$(top -bn1 | awk \"/Cpu\\(s\\)/{print 100-\\$8; exit}\"); "
+            "MEM=$(free -m | awk \"/Mem:/{printf \\\"%.1f|%.1f|%.1f\\\", (\\$3/\\$2)*100, \\$3/1024, \\$2/1024}\"); "
+            "DISK=$(df -P / | awk \"NR==2{gsub(/%/,\\\"\\\",\\$5); print \\$5}\"); "
+            "UP=$(uptime -p 2>/dev/null | sed \"s/^up //\" || uptime | awk -F\"up \" \"{print \\$2}\" | cut -d\",\" -f1); "
+            "echo \"${CPU:-0}|${MEM:-0|0|0}|${DISK:-0}|${UP:--}\"'"
+        )
+        res = run_ssh(device, sh_cmd, timeout=8)
+        if not res["ok"]:
+            return {"ok": False, "error": res.get("error", "SSH error")}
+        try:
+            parts = res["stdout"].splitlines()[-1].split("|")
+            return {
+                "ok": True,
+                "cpu": round(float(parts[0] or 0), 1),
+                "ram_pct": round(float(parts[1] or 0), 1),
+                "ram_text": f"{parts[2]} / {parts[3]} GB",
+                "disk_pct": round(float(parts[4] or 0), 1),
+                "uptime": parts[5].strip() if len(parts) > 5 else "—",
+            }
+        except Exception as e:
+            return {"ok": False, "error": f"Parse error: {e}"}
 
 
 def cleanup_term_session(sid):
@@ -133,157 +205,241 @@ HTML = r"""<!DOCTYPE html>
 <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
 <style>
   :root {
-    --bg: #070b14;
-    --surface: #0f172a;
+    --bg: #050811;
+    --surface: rgba(15, 23, 42, 0.78);
+    --surface-solid: #0f172a;
     --surface-2: #1e293b;
-    --surface-3: #0b1120;
-    --border: #233044;
+    --surface-3: #090e1a;
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(148, 163, 184, 0.26);
     --text: #f1f5f9;
     --muted: #94a3b8;
+    --dim: #64748b;
     --accent: #38bdf8;
-    --accent-2: #6366f1;
+    --accent-2: #818cf8;
     --green: #22c55e;
     --red: #ef4444;
     --amber: #f59e0b;
-    --purple: #a855f7;
+    --purple: #c084fc;
+    --radius: 14px;
   }
   * { box-sizing: border-box; }
   body {
-    font-family: 'Inter', system-ui, -apple-system, sans-serif;
-    background: radial-gradient(circle at top right, #162442 0%, var(--bg) 52%);
+    font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    background:
+      radial-gradient(900px 500px at 88% -10%, rgba(56, 189, 248, 0.14), transparent 60%),
+      radial-gradient(700px 450px at 10% 10%, rgba(129, 140, 248, 0.10), transparent 55%),
+      var(--bg);
     color: var(--text);
     margin: 0;
     min-height: 100vh;
     display: flex;
     flex-direction: column;
+    -webkit-font-smoothing: antialiased;
   }
+
+  /* Header */
   header {
     display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-    padding: 14px 26px; border-bottom: 1px solid var(--border);
-    background: rgba(15, 23, 42, 0.9); backdrop-filter: blur(12px);
+    padding: 12px 26px; border-bottom: 1px solid var(--border);
+    background: rgba(7, 11, 20, 0.82); backdrop-filter: blur(16px);
     position: sticky; top: 0; z-index: 30; gap: 14px;
   }
   .brand { display: flex; align-items: center; gap: 12px; }
   .logo {
-    width: 38px; height: 38px; border-radius: 10px;
+    width: 36px; height: 36px; border-radius: 10px;
     background: linear-gradient(135deg, var(--accent), var(--accent-2));
-    display: grid; place-items: center; font-weight: 800; color: #fff; font-size: 1.05rem;
-    box-shadow: 0 4px 18px rgba(56, 189, 248, 0.3);
+    display: grid; place-items: center; font-weight: 800; color: #050811; font-size: 0.95rem;
+    box-shadow: 0 0 24px rgba(56, 189, 248, 0.35);
   }
-  .brand h1 { margin: 0; font-size: 1.15rem; letter-spacing: -0.02em; }
-  .brand span { font-size: 0.76rem; color: var(--muted); }
-  .tabs { display: flex; gap: 6px; background: var(--surface-3); padding: 4px; border-radius: 10px; border: 1px solid var(--border); }
+  .brand h1 { margin: 0; font-size: 1.08rem; letter-spacing: -0.02em; font-weight: 700; }
+  .brand span { font-size: 0.74rem; color: var(--muted); }
+  .tabs {
+    display: flex; gap: 4px; background: var(--surface-3); padding: 4px;
+    border-radius: 10px; border: 1px solid var(--border);
+  }
   .tab-btn {
-    background: transparent; border: none; color: var(--muted); padding: 7px 14px;
-    border-radius: 7px; font-size: 0.84rem; font-weight: 600; cursor: pointer;
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    padding: 6px 14px; border-radius: 7px; font-size: 0.82rem; font-weight: 600; cursor: pointer;
   }
   .tab-btn:hover { color: var(--text); background: rgba(255,255,255,0.04); }
-  .tab-btn.active { background: linear-gradient(135deg, rgba(56,189,248,0.22), rgba(99,102,241,0.22)); color: #fff; border: 1px solid rgba(56,189,248,0.35); }
+  .tab-btn.active {
+    background: rgba(56, 189, 248, 0.14); color: #e0f2fe;
+    border-color: rgba(56, 189, 248, 0.32);
+  }
   .nav-actions { display: flex; gap: 8px; align-items: center; }
 
-  main { max-width: 1380px; width: 100%; margin: 0 auto; padding: 22px; flex: 1; }
-  .view { display: none; }
+  main { max-width: 1440px; width: 100%; margin: 0 auto; padding: 20px 24px 36px; flex: 1; }
+  .view { display: none; animation: fadeIn 0.16s ease; }
   .view.active { display: block; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
 
-  .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
-  .stats { display: flex; gap: 10px; flex-wrap: wrap; }
-  .stat-pill {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
-    padding: 8px 14px; font-size: 0.83rem; color: var(--muted);
-  }
-  .stat-pill strong { color: var(--text); margin-right: 4px; }
-
+  /* Controls */
   input, select, button, textarea {
     background: var(--surface-3); color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 8px 12px; font-size: 0.85rem; transition: 0.15s ease;
+    border-radius: 8px; padding: 8px 12px; font-size: 0.83rem; transition: 0.15s ease;
     font-family: inherit;
   }
-  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.15); }
   button { cursor: pointer; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
-  button:hover { border-color: #475569; background: var(--surface-2); }
+  button:hover { border-color: var(--border-strong); background: var(--surface-2); }
   .btn-primary { background: linear-gradient(135deg, #0284c7, #4f46e5); border: none; color: #fff; }
-  .btn-primary:hover { filter: brightness(1.1); }
-  .btn-wake { background: rgba(34, 197, 94, 0.14); border-color: rgba(34, 197, 94, 0.38); color: #86efac; }
-  .btn-wake:hover { background: rgba(34, 197, 94, 0.25); }
-  .btn-off { background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.38); color: #fca5a5; }
-  .btn-off:hover { background: rgba(239, 68, 68, 0.25); }
-  .btn-ai { background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.38); color: #7dd3fc; }
-  .btn-ai:hover { background: rgba(56, 189, 248, 0.25); }
-  .btn-term { background: rgba(168, 85, 247, 0.16); border-color: rgba(168, 85, 247, 0.42); color: #d8b4fe; }
-  .btn-term:hover { background: rgba(168, 85, 247, 0.28); }
+  .btn-primary:hover { filter: brightness(1.12); background: linear-gradient(135deg, #0284c7, #4f46e5); }
+  .btn-wake { background: rgba(34, 197, 94, 0.12); border-color: rgba(34, 197, 94, 0.34); color: #86efac; }
+  .btn-wake:hover { background: rgba(34, 197, 94, 0.22); }
+  .btn-warn { background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.34); color: #fcd34d; }
+  .btn-warn:hover { background: rgba(245, 158, 11, 0.22); }
+  .btn-off { background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.34); color: #fca5a5; }
+  .btn-off:hover { background: rgba(239, 68, 68, 0.22); }
+  .btn-accent { background: rgba(56, 189, 248, 0.12); border-color: rgba(56, 189, 248, 0.34); color: #7dd3fc; }
+  .btn-accent:hover { background: rgba(56, 189, 248, 0.22); }
+  .btn-term { background: rgba(192, 132, 252, 0.12); border-color: rgba(192, 132, 252, 0.34); color: #e9d5ff; }
+  .btn-term:hover { background: rgba(192, 132, 252, 0.22); }
+  .btn-icon { padding: 7px 9px; }
 
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(410px, 1fr)); gap: 18px; }
-  .card {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
-    padding: 18px; display: flex; flex-direction: column; gap: 11px;
-    box-shadow: 0 10px 30px rgba(0,0,0,0.25);
+  /* Live Data Windows: Top Telemetry Strip */
+  .telemetry-strip {
+    display: grid; grid-template-columns: repeat(4, minmax(180px, 1fr)); gap: 14px; margin-bottom: 18px;
   }
-  .card:hover { border-color: #364966; }
+  @media (max-width: 960px) { .telemetry-strip { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 560px) { .telemetry-strip { grid-template-columns: 1fr; } }
+  .kpi-card {
+    background: var(--surface); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px 16px; display: flex; flex-direction: column; gap: 6px;
+    position: relative; overflow: hidden;
+  }
+  .kpi-label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+  .kpi-value { font-size: 1.55rem; font-weight: 700; letter-spacing: -0.03em; display: flex; align-items: baseline; gap: 8px; }
+  .kpi-sub { font-size: 0.75rem; color: var(--dim); }
+  .sparkline { width: 100%; height: 28px; display: block; margin-top: 2px; }
+
+  /* Toolbar */
+  .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
+  .toolbar-left, .toolbar-right { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+  /* Node Grid & Cards */
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(430px, 1fr)); gap: 18px; }
+  @media (max-width: 520px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--surface); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 18px; display: flex; flex-direction: column; gap: 12px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    transition: border-color 0.18s ease, transform 0.18s ease;
+  }
+  .card:hover { border-color: rgba(56, 189, 248, 0.32); }
   .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   .badge {
     display: inline-flex; align-items: center; gap: 6px;
-    padding: 4px 10px; border-radius: 999px; font-size: 0.72rem; font-weight: 700;
+    padding: 4px 10px; border-radius: 999px; font-size: 0.71rem; font-weight: 700; letter-spacing: 0.02em;
   }
   .dot { width: 7px; height: 7px; border-radius: 50%; }
-  .on { background: rgba(34, 197, 94, 0.15); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.3); }
+  .on { background: rgba(34, 197, 94, 0.14); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.3); }
   .on .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
   .off { background: rgba(239, 68, 68, 0.12); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.28); }
   .off .dot { background: var(--red); }
-  .meta { font-size: 0.78rem; color: var(--muted); font-family: ui-monospace, monospace; }
-  .chip-label { font-size: 0.67rem; text-transform: uppercase; letter-spacing: 0.06em; color: #64748b; margin-bottom: -5px; }
-  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .meta { font-size: 0.76rem; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  /* Per-Node Live Metrics Window */
+  .metrics-box {
+    background: rgba(5, 8, 17, 0.65); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+  }
+  .metric-item { display: flex; flex-direction: column; gap: 4px; }
+  .metric-head { display: flex; justify-content: space-between; font-size: 0.71rem; color: var(--muted); }
+  .metric-head strong { color: var(--text); font-family: ui-monospace, monospace; }
+  .bar-track { height: 5px; background: rgba(148, 163, 184, 0.14); border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; transition: width 0.4s ease; }
+  .bar-cpu { background: linear-gradient(90deg, #38bdf8, #818cf8); }
+  .bar-ram { background: linear-gradient(90deg, #a855f7, #ec4899); }
+  .bar-disk { background: linear-gradient(90deg, #22c55e, #10b981); }
+  .bar-high { background: linear-gradient(90deg, #f59e0b, #ef4444); }
+  .metrics-footer {
+    grid-column: 1 / -1; display: flex; justify-content: space-between; align-items: center;
+    font-size: 0.71rem; color: var(--dim); border-top: 1px solid rgba(148,163,184,0.08); padding-top: 6px; margin-top: 2px;
+  }
+
+  /* Snippets & Command Bar */
+  .chip-label { font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.07em; color: var(--dim); margin-bottom: -6px; font-weight: 700; }
+  .chips { display: flex; gap: 5px; flex-wrap: wrap; }
   .chip {
-    font-size: 0.73rem; padding: 4px 8px; border-radius: 6px;
+    font-size: 0.72rem; padding: 4px 8px; border-radius: 6px;
     background: var(--surface-3); border: 1px solid var(--border); color: var(--muted);
   }
   .chip:hover { color: var(--text); border-color: var(--accent); }
-  .chip-fill { border-style: dashed; border-color: rgba(56, 189, 248, 0.42); color: #7dd3fc; }
-  .chip-fill:hover { background: rgba(56, 189, 248, 0.15); border-style: solid; }
+  .chip-fill { border-style: dashed; border-color: rgba(56, 189, 248, 0.38); color: #7dd3fc; }
+  .chip-fill:hover { background: rgba(56, 189, 248, 0.14); border-style: solid; }
   .cmd-bar { display: flex; gap: 6px; }
-  .cmd-bar input { flex: 1; font-family: ui-monospace, monospace; font-size: 0.81rem; }
+  .cmd-bar input { flex: 1; font-family: ui-monospace, monospace; font-size: 0.8rem; }
   pre {
-    background: #050810; border: 1px solid #1e293b; padding: 10px 12px;
-    border-radius: 8px; overflow: auto; font-size: 0.77rem; max-height: 195px; min-height: 54px;
-    white-space: pre-wrap; margin: 0; color: #cbd5e1; font-family: ui-monospace, monospace; line-height: 1.42;
+    background: #04070e; border: 1px solid var(--border); padding: 10px 12px;
+    border-radius: 9px; overflow: auto; font-size: 0.76rem; max-height: 185px; min-height: 48px;
+    white-space: pre-wrap; margin: 0; color: #cbd5e1; font-family: ui-monospace, monospace; line-height: 1.45;
   }
+
+  /* Live Activity Feed Window */
+  .activity-panel {
+    margin-top: 20px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 14px 16px;
+  }
+  .activity-log {
+    max-height: 150px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 0.75rem;
+    display: flex; flex-direction: column; gap: 4px; margin-top: 8px;
+  }
+  .log-entry { display: flex; gap: 10px; color: var(--muted); padding: 3px 6px; border-radius: 5px; background: rgba(5,8,17,0.5); }
+  .log-time { color: var(--dim); flex-shrink: 0; }
+  .log-ok { color: #86efac; }
+  .log-err { color: #fca5a5; }
+  .log-info { color: #7dd3fc; }
 
   /* Live Terminal Workspace */
   .term-shell {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
-    padding: 16px; display: flex; flex-direction: column; gap: 10px; height: calc(100vh - 135px);
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px; display: flex; flex-direction: column; gap: 10px; height: calc(100vh - 125px);
   }
   .term-toolbar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
-  #xtermContainer { flex: 1; background: #050810; border: 1px solid var(--border); border-radius: 10px; padding: 8px; overflow: hidden; }
+  #xtermContainer { flex: 1; background: #04070e; border: 1px solid var(--border); border-radius: 10px; padding: 8px; overflow: hidden; }
 
   /* Docs & Settings Panels */
   .panel {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
-    padding: 20px; margin-bottom: 18px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 20px 22px; margin-bottom: 18px;
   }
-  .panel h2 { margin: 0 0 12px; font-size: 1.05rem; color: var(--accent); }
-  .panel h3 { margin: 16px 0 8px; font-size: 0.92rem; color: #e2e8f0; }
-  .panel p, .panel li { font-size: 0.87rem; color: var(--muted); line-height: 1.6; }
+  .panel h2 { margin: 0 0 10px; font-size: 1.05rem; color: var(--accent); display: flex; align-items: center; gap: 8px; }
+  .panel h3 { margin: 16px 0 8px; font-size: 0.9rem; color: #e2e8f0; }
+  .panel p, .panel li { font-size: 0.85rem; color: var(--muted); line-height: 1.65; }
+  .panel code { background: rgba(56,189,248,0.1); color: #7dd3fc; padding: 1px 5px; border-radius: 4px; font-size: 0.8rem; }
+  .docs-table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 0.82rem; }
+  .docs-table th, .docs-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  .docs-table th { color: var(--text); font-weight: 600; background: rgba(5,8,17,0.4); }
+  .docs-table td { color: var(--muted); }
   .code-wrap { position: relative; margin: 8px 0; }
   .code-box {
-    background: #050810; border: 1px solid var(--border); border-radius: 8px;
-    padding: 12px 14px; font-family: ui-monospace, monospace; font-size: 0.8rem;
-    color: #7dd3fc; overflow-x: auto; white-space: pre;
+    background: #04070e; border: 1px solid var(--border); border-radius: 9px;
+    padding: 12px 14px; font-family: ui-monospace, monospace; font-size: 0.78rem;
+    color: #7dd3fc; overflow-x: auto; white-space: pre; line-height: 1.5;
   }
-  .copy-btn { position: absolute; top: 8px; right: 8px; font-size: 0.72rem; padding: 4px 8px; }
-  .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+  .copy-btn { position: absolute; top: 8px; right: 8px; font-size: 0.71rem; padding: 4px 8px; }
+  .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; }
   .field { display: flex; flex-direction: column; gap: 5px; }
-  .field label { font-size: 0.78rem; color: var(--muted); font-weight: 600; }
-  .snip-row { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; background: var(--surface-3); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 6px; gap: 10px; flex-wrap: wrap; }
+  .field label { font-size: 0.77rem; color: var(--muted); font-weight: 600; }
+  .snip-row {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 8px 12px; background: var(--surface-3); border: 1px solid var(--border);
+    border-radius: 8px; margin-bottom: 6px; gap: 10px; flex-wrap: wrap;
+  }
 
   /* Modals */
   .modal-backdrop {
-    display: none; position: fixed; inset: 0; background: rgba(2, 6, 23, 0.82);
-    backdrop-filter: blur(4px); z-index: 50; place-items: center; padding: 18px;
+    display: none; position: fixed; inset: 0; background: rgba(2, 6, 23, 0.8);
+    backdrop-filter: blur(6px); z-index: 50; place-items: center; padding: 18px;
   }
   .modal-backdrop.open { display: grid; }
   .modal {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+    background: var(--surface-solid); border: 1px solid var(--border-strong); border-radius: 16px;
     max-width: 600px; width: 100%; max-height: 88vh; overflow-y: auto; padding: 22px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
   }
   .modal-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
   .modal-grid .full { grid-column: 1 / -1; }
@@ -291,8 +447,8 @@ HTML = r"""<!DOCTYPE html>
   /* Toast */
   #toast {
     position: fixed; bottom: 22px; right: 22px; z-index: 80;
-    background: var(--surface-2); border: 1px solid var(--accent); color: #fff;
-    padding: 10px 16px; border-radius: 10px; font-size: 0.84rem; font-weight: 600;
+    background: var(--surface-solid); border: 1px solid var(--accent); color: #fff;
+    padding: 10px 16px; border-radius: 10px; font-size: 0.83rem; font-weight: 600;
     box-shadow: 0 12px 30px rgba(0,0,0,0.45); opacity: 0; pointer-events: none; transition: 0.2s ease;
   }
   #toast.show { opacity: 1; transform: translateY(-4px); }
@@ -304,17 +460,17 @@ HTML = r"""<!DOCTYPE html>
       <div class="logo">JF</div>
       <div>
         <h1>JFLanCont</h1>
-        <span>LAN Node, Live SSH &amp; AI Controller</span>
+        <span>LAN Node, Telemetry &amp; Live SSH Controller</span>
       </div>
     </div>
     <div class="tabs">
-      <button class="tab-btn active" onclick="switchTab('nodes', this)">Nodes</button>
+      <button class="tab-btn active" onclick="switchTab('nodes', this)">Dashboard</button>
       <button class="tab-btn" onclick="switchTab('terminal', this)">Live Terminal</button>
       <button class="tab-btn" onclick="switchTab('docs', this)">Setup &amp; Docs</button>
       <button class="tab-btn" onclick="switchTab('settings', this)">Settings</button>
     </div>
     <div class="nav-actions">
-      <button onclick="loadDevices(true)">↻ Refresh</button>
+      <button onclick="refreshAll(true)" title="Refresh status & telemetry">↻ Refresh</button>
       <button class="btn-primary" onclick="openNodeModal()">+ Add Node</button>
     </div>
   </header>
@@ -322,14 +478,54 @@ HTML = r"""<!DOCTYPE html>
   <main>
     <!-- ==================== VIEW 1: NODES DASHBOARD ==================== -->
     <section id="view-nodes" class="view active">
-      <div class="toolbar">
-        <div class="stats" id="statsBar"></div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <input id="nodeSearch" placeholder="Filter nodes by name or IP..." oninput="renderDevices()" style="min-width:220px">
-          <button class="btn-wake" onclick="wakeAll()">⚡ Wake All</button>
+      <div class="telemetry-strip">
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Fleet Availability</span><span class="badge on" id="kpiHealthBadge"><span class="dot"></span>LIVE</span></div>
+          <div class="kpi-value"><span id="kpiOnline">0</span><span style="font-size:0.9rem;color:var(--muted)">/ <span id="kpiTotal">0</span> online</span></div>
+          <div class="kpi-sub" id="kpiOfflineText">0 nodes offline</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Avg LAN Latency</span><span id="kpiLatencyRange" style="font-family:monospace"></span></div>
+          <div class="kpi-value"><span id="kpiAvgLatency">—</span><span style="font-size:0.85rem;color:var(--muted)">ms</span></div>
+          <svg class="sparkline" id="latencySpark" viewBox="0 0 160 28" preserveAspectRatio="none"></svg>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Active SSH / Streams</span></div>
+          <div class="kpi-value"><span id="kpiSessions">0</span><span style="font-size:0.85rem;color:var(--muted)">open</span></div>
+          <div class="kpi-sub" id="kpiLastPoll">Last poll: —</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Auto-Refresh</span><span id="kpiRefreshInterval" style="font-family:monospace">15s</span></div>
+          <div class="kpi-value" style="font-size:1.15rem;margin-top:4px">
+            <button class="btn-wake" style="width:100%" onclick="wakeAll()">⚡ Wake All Nodes</button>
+          </div>
+          <div class="kpi-sub">Sends WoL magic packets to all nodes</div>
         </div>
       </div>
+
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <input id="nodeSearch" placeholder="Filter by name, IP, or OS..." oninput="renderDevices()" style="min-width:250px">
+          <select id="statusFilter" onchange="renderDevices()">
+            <option value="all">All Status</option>
+            <option value="online">Online Only</option>
+            <option value="offline">Offline Only</option>
+          </select>
+        </div>
+        <div class="toolbar-right">
+          <button class="btn-accent" onclick="pollAllMetrics()">📊 Poll Telemetry Now</button>
+        </div>
+      </div>
+
       <div id="devices" class="grid"></div>
+
+      <div class="activity-panel">
+        <div class="row">
+          <strong style="font-size:0.84rem;color:var(--accent)">📡 Live Activity Feed</strong>
+          <button class="chip" onclick="clearActivityLog()">Clear</button>
+        </div>
+        <div id="activityLog" class="activity-log"></div>
+      </div>
     </section>
 
     <!-- ==================== VIEW 2: LIVE PTY TERMINAL ==================== -->
@@ -337,13 +533,13 @@ HTML = r"""<!DOCTYPE html>
       <div class="term-shell">
         <div class="row">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <select id="termNodeSelect" style="min-width:220px"></select>
+            <select id="termNodeSelect" style="min-width:230px"></select>
             <button class="btn-primary" onclick="connectSelectedTerminal()">Connect SSH</button>
             <button class="btn-off" onclick="disconnectTerminal()">Disconnect</button>
             <span id="termStatus" class="badge off"><span class="dot"></span>IDLE</span>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-            <button class="btn-ai" onclick="pasteToTerminal()" title="Paste from clipboard (Ctrl+V / Right-Click)">📋 Paste</button>
+            <button class="btn-accent" onclick="pasteToTerminal()" title="Paste from clipboard">📋 Paste</button>
             <button class="chip" onclick="sendTermRaw('\x03')">Ctrl+C</button>
             <button class="chip" onclick="sendTermRaw('\x0c')">Clear</button>
             <button class="chip" onclick="adjustFont(-1)">A-</button>
@@ -351,44 +547,87 @@ HTML = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="term-toolbar" id="termSnippets"></div>
-        <div id="xtermContainer" title="Tip: Ctrl+V, Right-Click, or 📋 Paste to paste commands"></div>
+        <div id="xtermContainer" title="Tip: Highlight to copy. Ctrl+V, Right-Click, or Paste button to paste."></div>
       </div>
     </section>
 
     <!-- ==================== VIEW 3: SETUP GUIDE & DOCS ==================== -->
     <section id="view-docs" class="view">
       <div class="panel">
-        <h2>1. Prepare a Windows Target PC (OpenSSH + Ollama LAN)</h2>
-        <p>Run these commands once in <strong>PowerShell (Administrator)</strong> on your Windows PC so <code>Serverdog</code> can wake it, open live SSH terminals, and route Open WebUI requests to its GPU:</p>
+        <h2>1. Windows Target Setup (OpenSSH Server)</h2>
+        <p>Run the following commands once in <strong>PowerShell (Administrator)</strong> on any Windows 10/11 node to enable SSH access, live telemetry, and remote power control:</p>
         <div class="code-wrap">
           <button class="copy-btn" onclick="copyCode(this)">Copy</button>
           <div class="code-box">Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
 Start-Service sshd
 Set-Service -Name sshd -StartupType Automatic
-New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22
-[System.Environment]::SetEnvironmentVariable("OLLAMA_HOST", "0.0.0.0:11434", "Machine")
-[System.Environment]::SetEnvironmentVariable("OLLAMA_FLASH_ATTENTION", "1", "Machine")
-[System.Environment]::SetEnvironmentVariable("OLLAMA_KV_CACHE_TYPE", "q8_0", "Machine")
-New-NetFirewallRule -Name "Ollama-LAN-In" -DisplayName "Ollama LAN API (11434)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 11434</div>
+New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22</div>
         </div>
-        <h3>Wake-on-LAN &amp; Terminal Copy/Paste Tips</h3>
+        <h3>Optional: Set PowerShell as Default SSH Shell</h3>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <div class="code-box">New-ItemProperty -Path "HKLM:\SOFTWARE\OpenSSH" -Name DefaultShell -Value "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -PropertyType String -Force</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>2. Linux Target Setup (OpenSSH + Passwordless Shutdown)</h2>
+        <p>Install and enable OpenSSH on Debian/Ubuntu-based hosts:</p>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <div class="code-box">sudo apt update &amp;&amp; sudo apt install -y openssh-server ethtool
+sudo systemctl enable --now ssh</div>
+        </div>
+        <h3>Allow Remote Shutdown &amp; Reboot Without Password Prompt</h3>
+        <p>JFLanCont runs <code>sudo -n shutdown -h now</code> and <code>sudo -n reboot</code>. Grant your SSH user permission via <code>sudo visudo</code>:</p>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <div class="code-box">your_username ALL=(ALL) NOPASSWD: /sbin/shutdown, /sbin/reboot</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>3. Wake-on-LAN (WoL) Configuration</h2>
         <ul>
-          <li><strong>BIOS:</strong> Enable <em>Wake on LAN / Power on by PCI-E</em> and disable <em>ErP Ready</em>.</li>
-          <li><strong>Device Manager:</strong> Open your Ethernet or Wi-Fi adapter properties → <em>Power Management</em> → check <strong>Allow this device to wake the computer</strong> and <strong>Only allow a magic packet</strong>.</li>
-          <li><strong>Recommended Start AI Command:</strong> <code>powershell -Command "Start-Process ollama -ArgumentList 'serve' -WindowStyle Hidden"</code></li>
-          <li><strong>Terminal Copy &amp; Paste:</strong> Highlighting text inside the terminal copies it automatically. Press <code>Ctrl+V</code>, right-click inside the terminal, or click <strong>📋 Paste</strong> to paste copied commands.</li>
+          <li><strong>BIOS / UEFI:</strong> Enable <em>Wake on LAN</em> / <em>Power on by PCI-E</em> and disable <em>ErP Ready</em> (ErP cuts standby NIC power).</li>
+          <li><strong>Windows:</strong> Open <em>Device Manager</em> → Network Adapters → your NIC → <em>Power Management</em> → check <strong>Allow this device to wake the computer</strong> and <strong>Only allow a magic packet</strong>. Also disable <em>Fast Startup</em> in Control Panel → Power Options.</li>
+          <li><strong>Linux:</strong> Enable WoL on your interface (e.g., <code>eth0</code>) with <code>sudo ethtool -s eth0 wol g</code>.</li>
+          <li><strong>Docker Note:</strong> If running JFLanCont inside Docker, use <code>network_mode: host</code> so UDP broadcast magic packets reach your LAN subnet.</li>
         </ul>
       </div>
 
       <div class="panel">
-        <h2>2. REST API Reference (For Scripts, n8n &amp; Open WebUI Agents)</h2>
-        <p>Automate any registered node using its 8-character <strong>Node ID</strong> shown on each card:</p>
+        <h2>4. SFTP Path Examples &amp; Terminal Tips</h2>
+        <table class="docs-table">
+          <thead><tr><th>OS</th><th>Example SFTP Path</th><th>Notes</th></tr></thead>
+          <tbody>
+            <tr><td>Windows</td><td><code>C:/Users/alice/Desktop/file.txt</code></td><td>Use forward slashes <code>/</code> for reliable SFTP transfers.</td></tr>
+            <tr><td>Linux</td><td><code>/home/alice/docker-compose.yml</code></td><td>Ensure the SSH user has read/write permissions on the target directory.</td></tr>
+          </tbody>
+        </table>
+        <p><strong>Terminal Copy/Paste:</strong> Highlighting text inside the live terminal copies it automatically. Use <code>Ctrl+V</code>, right-click, or the <strong>Paste</strong> button to paste commands.</p>
+      </div>
+
+      <div class="panel">
+        <h2>5. REST API Reference</h2>
+        <p>Automate any registered node from scripts, Home Assistant, or cron using its 8-character <strong>Node ID</strong>:</p>
+        <table class="docs-table">
+          <thead><tr><th>Method</th><th>Endpoint</th><th>Description</th></tr></thead>
+          <tbody>
+            <tr><td><code>GET</code></td><td><code>/api/devices</code></td><td>List all nodes with live online status and TCP latency (ms).</td></tr>
+            <tr><td><code>GET</code></td><td><code>/api/devices/&lt;ID&gt;/metrics</code></td><td>Fetch live CPU %, RAM, Disk %, and uptime via SSH.</td></tr>
+            <tr><td><code>POST</code></td><td><code>/api/devices/&lt;ID&gt;/wake</code></td><td>Send a Wake-on-LAN magic packet to the node's MAC address.</td></tr>
+            <tr><td><code>POST</code></td><td><code>/api/devices/&lt;ID&gt;/reboot</code></td><td>Reboot the target node over SSH.</td></tr>
+            <tr><td><code>POST</code></td><td><code>/api/devices/&lt;ID&gt;/shutdown</code></td><td>Power off the target node over SSH.</td></tr>
+            <tr><td><code>POST</code></td><td><code>/api/devices/&lt;ID&gt;/exec</code></td><td>Run a command: <code>{"command": "uptime"}</code></td></tr>
+          </tbody>
+        </table>
         <div class="code-wrap">
           <button class="copy-btn" onclick="copyCode(this)">Copy</button>
-          <div class="code-box">GET  http://127.0.0.1:{{ port }}/api/devices
-POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/wake
-POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/shutdown
-POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/exec   {"command": "nvidia-smi"}</div>
+          <div class="code-box">curl -X POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/wake
+curl -X POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/exec \
+  -H "Content-Type: application/json" \
+  -d '{"command": "hostname"}'</div>
         </div>
       </div>
     </section>
@@ -396,11 +635,15 @@ POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/exec   {"command": 
     <!-- ==================== VIEW 4: SETTINGS ==================== -->
     <section id="view-settings" class="view">
       <div class="panel">
-        <h2>General &amp; Terminal Preferences</h2>
+        <h2>General &amp; Polling Preferences</h2>
         <div class="settings-grid">
           <div class="field">
-            <label>Auto-Refresh Interval (seconds)</label>
+            <label>Status Auto-Refresh (seconds)</label>
             <input type="number" id="setRefresh" min="5" max="300">
+          </div>
+          <div class="field">
+            <label>Telemetry Poll Interval (seconds)</label>
+            <input type="number" id="setMetrics" min="10" max="600">
           </div>
           <div class="field">
             <label>Default SSH Port</label>
@@ -418,10 +661,10 @@ POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/exec   {"command": 
 
       <div class="panel">
         <h2>Custom Quick-Command Snippets</h2>
-        <p><strong>Fill-In</strong> snippets type the prefix into your command bar or live terminal without pressing Enter. <strong>Instant Run</strong> snippets execute immediately.</p>
+        <p><strong>Fill-In</strong> snippets insert a command prefix into the input bar or terminal without pressing Enter. <strong>Instant Run</strong> snippets execute immediately.</p>
         <div class="settings-grid" style="margin-bottom:12px">
-          <input id="snipLabel" placeholder="Label (e.g. Pull Qwen)">
-          <input id="snipCmd" placeholder="Command (e.g. ollama pull )">
+          <input id="snipLabel" placeholder="Label (e.g. Restart Docker)">
+          <input id="snipCmd" placeholder="Command (e.g. sudo systemctl restart docker)">
           <select id="snipMode">
             <option value="fill">Fill-In (Type for me)</option>
             <option value="run">Instant Run</option>
@@ -432,14 +675,14 @@ POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/exec   {"command": 
             <option value="linux">Linux Only</option>
           </select>
         </div>
-        <button class="btn-ai" onclick="addSnippet()" style="margin-bottom:14px">+ Add Snippet</button>
+        <button class="btn-accent" onclick="addSnippet()" style="margin-bottom:14px">+ Add Snippet</button>
         <div id="snippetsList"></div>
       </div>
 
       <div class="panel">
         <h2>Backup &amp; Restore Nodes</h2>
-        <div style="display:flex;gap:10px;flex-wrap:wrap">
-          <button class="btn-ai" onclick="window.open('/api/backup/export','_blank')">⬇ Export devices.json</button>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+          <button class="btn-accent" onclick="window.open('/api/backup/export','_blank')">⬇ Export devices.json</button>
           <input type="file" id="importFile" accept=".json">
           <button onclick="importBackup()">⬆ Import Backup</button>
         </div>
@@ -456,19 +699,20 @@ POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/exec   {"command": 
       </div>
       <form id="nodeForm" class="modal-grid">
         <input type="hidden" name="id" id="nodeId">
-        <div class="field"><label>Node Name</label><input name="name" placeholder="Desktop-RTX5070" required></div>
+        <div class="field"><label>Node Name</label><input name="name" placeholder="Workstation-01" required></div>
         <div class="field"><label>OS</label>
           <select name="os"><option value="windows">Windows</option><option value="linux">Linux</option></select>
         </div>
         <div class="field"><label>IP Address</label><input name="ip" placeholder="192.168.1.50" required></div>
         <div class="field"><label>MAC Address</label><input name="mac" placeholder="AA:BB:CC:DD:EE:FF" required></div>
-        <div class="field"><label>SSH Username</label><input name="ssh_user" placeholder="disco" required></div>
+        <div class="field"><label>SSH Username</label><input name="ssh_user" placeholder="admin" required></div>
         <div class="field"><label>SSH Port</label><input name="ssh_port" type="number" value="22" required></div>
         <div class="field full"><label>SSH Password</label><input name="ssh_pass" type="password" id="nodePass" placeholder="Password (leave blank when editing to keep)"></div>
-        <div class="field full"><label>Start AI Command (Optional)</label><input name="ai_cmd" placeholder="powershell -Command &quot;Start-Process ollama -ArgumentList 'serve' -WindowStyle Hidden&quot;"></div>
+        <div class="field"><label>Custom Action Label (Optional)</label><input name="custom_cmd_label" placeholder="e.g. Start Service"></div>
+        <div class="field"><label>Custom Action Command (Optional)</label><input name="custom_cmd" placeholder="e.g. docker compose up -d"></div>
         <div class="full" style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
           <button type="button" onclick="toggleModal('nodeModal',false)">Cancel</button>
-          <button type="submit" class="btn-primary" id="nodeSubmitBtn">Save Node</button>
+          <button type="submit" class="btn-primary">Save Node</button>
         </div>
       </form>
     </div>
@@ -484,19 +728,19 @@ POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/exec   {"command": 
       <form id="uploadForm" style="display:flex;flex-direction:column;gap:9px;margin-bottom:16px">
         <label style="font-size:0.8rem;color:var(--muted)">Upload File to Remote Node</label>
         <input type="file" id="sftpFile" required>
-        <input id="sftpRemotePath" placeholder="Remote path (e.g. C:/Users/disco/Desktop/test.py)" required>
+        <input id="sftpRemotePath" placeholder="Remote path (e.g. /home/user/file.txt or C:/Users/user/file.txt)" required>
         <button type="submit" class="btn-primary">⬆ Upload via SFTP</button>
       </form>
       <label style="font-size:0.8rem;color:var(--muted)">Download File from Remote Node</label>
       <div style="display:flex;gap:8px;margin-top:6px">
         <input id="sftpDownloadPath" style="flex:1" placeholder="Remote file path">
-        <button class="btn-ai" onclick="downloadSftp()">⬇ Download</button>
+        <button class="btn-accent" onclick="downloadSftp()">⬇ Download</button>
       </div>
       <pre id="sftpOut" style="margin-top:12px">Ready.</pre>
     </div>
   </div>
 
-  <!-- Manual Paste Fallback Modal (when HTTP blocks navigator.clipboard.readText) -->
+  <!-- Manual Paste Fallback Modal -->
   <div id="pasteModal" class="modal-backdrop" onclick="if(event.target===this)toggleModal('pasteModal',false)">
     <div class="modal">
       <div class="row" style="margin-bottom:10px">
@@ -516,8 +760,11 @@ POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/exec   {"command": 
 
 <script>
 let devicesCache = [];
-let settingsCache = { refresh_seconds: 15, default_ssh_port: 22, term_font_size: 14, custom_snippets: [] };
+let metricsCache = {};
+let latencyHistory = [];
+let settingsCache = { refresh_seconds: 15, metrics_seconds: 20, default_ssh_port: 22, term_font_size: 14, custom_snippets: [] };
 let refreshTimer = null;
+let metricsTimer = null;
 const cmdHistory = {};
 const histIndex = {};
 const activeStreams = {};
@@ -530,11 +777,30 @@ let currentSid = null;
 let termEventSource = null;
 let inputQueue = Promise.resolve();
 
+function esc(str) {
+  return String(str ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
 function toast(msg) {
   const t = document.getElementById('toast');
   t.textContent = msg;
   t.classList.add('show');
   setTimeout(() => t.classList.remove('show'), 2600);
+}
+
+function logEvent(msg, level = 'info') {
+  const el = document.getElementById('activityLog');
+  if (!el) return;
+  const time = new Date().toLocaleTimeString();
+  const row = document.createElement('div');
+  row.className = 'log-entry';
+  row.innerHTML = `<span class="log-time">[${time}]</span><span class="log-${level}">${esc(msg)}</span>`;
+  el.prepend(row);
+  while (el.children.length > 40) el.removeChild(el.lastChild);
+}
+
+function clearActivityLog() {
+  document.getElementById('activityLog').innerHTML = '';
 }
 
 function toggleModal(id, open) {
@@ -551,7 +817,20 @@ function switchTab(name, btn) {
 
 function copyCode(btn) {
   const text = btn.nextElementSibling.textContent;
-  navigator.clipboard.writeText(text);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => toast('Copied to clipboard')).catch(() => fallbackCopy(text));
+  } else {
+    fallbackCopy(text);
+  }
+}
+
+function fallbackCopy(text) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand('copy');
+  document.body.removeChild(ta);
   toast('Copied to clipboard');
 }
 
@@ -573,50 +852,146 @@ function applyTerminalText(current, chunk) {
 }
 
 async function init() {
+  logEvent('JFLanCont initialized', 'ok');
   await loadSettings();
   await loadDevices(true);
-  resetRefreshTimer();
+  pollAllMetrics();
+  resetTimers();
 }
 
-function resetRefreshTimer() {
+function resetTimers() {
   if (refreshTimer) clearInterval(refreshTimer);
+  if (metricsTimer) clearInterval(metricsTimer);
   const secs = Math.max(5, parseInt(settingsCache.refresh_seconds || 15, 10));
+  const msecs = Math.max(10, parseInt(settingsCache.metrics_seconds || 20, 10));
+  document.getElementById('kpiRefreshInterval').textContent = secs + 's';
   refreshTimer = setInterval(() => loadDevices(false), secs * 1000);
+  metricsTimer = setInterval(() => pollAllMetrics(), msecs * 1000);
+}
+
+async function refreshAll(force = true) {
+  await loadDevices(force);
+  await pollAllMetrics();
 }
 
 async function loadSettings() {
   const res = await fetch('/api/settings');
   settingsCache = await res.json();
-  document.getElementById('setRefresh').value = settingsCache.refresh_seconds;
-  document.getElementById('setSshPort').value = settingsCache.default_ssh_port;
-  document.getElementById('setFontSize').value = settingsCache.term_font_size;
+  document.getElementById('setRefresh').value = settingsCache.refresh_seconds || 15;
+  document.getElementById('setMetrics').value = settingsCache.metrics_seconds || 20;
+  document.getElementById('setSshPort').value = settingsCache.default_ssh_port || 22;
+  document.getElementById('setFontSize').value = settingsCache.term_font_size || 14;
   renderSnippetsSettings();
   renderTermSnippets();
 }
 
 async function loadDevices(forceRender = false) {
-  const res = await fetch('/api/devices');
-  devicesCache = await res.json();
-  updateTermNodeSelect();
+  try {
+    const res = await fetch('/api/devices');
+    devicesCache = await res.json();
+    updateTermNodeSelect();
+    updateKpiStrip();
 
-  const devicesEl = document.getElementById('devices');
-  const isTypingInCard = document.activeElement && devicesEl.contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
-  const isStreaming = Object.keys(activeStreams).length > 0;
-  if (forceRender || (!isTypingInCard && !isStreaming)) {
-    renderDevices();
+    const devicesEl = document.getElementById('devices');
+    const isTypingInCard = document.activeElement && devicesEl.contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
+    const isStreaming = Object.keys(activeStreams).length > 0;
+    if (forceRender || (!isTypingInCard && !isStreaming)) {
+      renderDevices();
+    }
+  } catch (e) {
+    logEvent('Failed to poll devices: ' + e.message, 'err');
   }
+}
+
+function updateKpiStrip() {
+  const total = devicesCache.length;
+  const onlineList = devicesCache.filter(d => d.online);
+  const onlineCount = onlineList.length;
+  document.getElementById('kpiOnline').textContent = onlineCount;
+  document.getElementById('kpiTotal').textContent = total;
+  document.getElementById('kpiOfflineText').textContent = `${total - onlineCount} node${total - onlineCount === 1 ? '' : 's'} offline`;
+  document.getElementById('kpiLastPoll').textContent = 'Last poll: ' + new Date().toLocaleTimeString();
+  document.getElementById('kpiSessions').textContent = Object.keys(activeStreams).length + (currentSid ? 1 : 0);
+
+  const lats = onlineList.map(d => d.latency_ms).filter(v => typeof v === 'number');
+  if (lats.length) {
+    const avg = +(lats.reduce((a, b) => a + b, 0) / lats.length).toFixed(1);
+    document.getElementById('kpiAvgLatency').textContent = avg;
+    document.getElementById('kpiLatencyRange').textContent = `${Math.min(...lats)}–${Math.max(...lats)}ms`;
+    latencyHistory.push(avg);
+    if (latencyHistory.length > 24) latencyHistory.shift();
+    drawSparkline('latencySpark', latencyHistory);
+  } else {
+    document.getElementById('kpiAvgLatency').textContent = '—';
+    document.getElementById('kpiLatencyRange').textContent = '';
+  }
+}
+
+function drawSparkline(svgId, values) {
+  const svg = document.getElementById(svgId);
+  if (!svg || values.length < 2) return;
+  const max = Math.max(...values, 1);
+  const min = Math.min(...values, 0);
+  const span = Math.max(max - min, 0.5);
+  const pts = values.map((v, i) => {
+    const x = (i / (values.length - 1)) * 160;
+    const y = 25 - ((v - min) / span) * 20;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(' ');
+  svg.innerHTML = `<polyline fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="${pts}" />`;
+}
+
+async function pollAllMetrics() {
+  const online = devicesCache.filter(d => d.online);
+  await Promise.all(online.map(async (d) => {
+    try {
+      const res = await fetch(`/api/devices/${d.id}/metrics`);
+      const data = await res.json();
+      if (data.ok) {
+        metricsCache[d.id] = data;
+        updateCardMetricsDOM(d.id, data);
+      }
+    } catch (_) {}
+  }));
+}
+
+function barClass(base, pct) {
+  return pct >= 85 ? 'bar-fill bar-high' : `bar-fill ${base}`;
+}
+
+function updateCardMetricsDOM(devId, m) {
+  const box = document.getElementById('metrics-' + devId);
+  if (!box || !m) return;
+  box.innerHTML = `
+    <div class="metric-item">
+      <div class="metric-head"><span>CPU</span><strong>${m.cpu}%</strong></div>
+      <div class="bar-track"><div class="${barClass('bar-cpu', m.cpu)}" style="width:${Math.min(100, m.cpu)}%"></div></div>
+    </div>
+    <div class="metric-item">
+      <div class="metric-head"><span>RAM</span><strong>${m.ram_pct}%</strong></div>
+      <div class="bar-track"><div class="${barClass('bar-ram', m.ram_pct)}" style="width:${Math.min(100, m.ram_pct)}%"></div></div>
+    </div>
+    <div class="metric-item">
+      <div class="metric-head"><span>DISK</span><strong>${m.disk_pct}%</strong></div>
+      <div class="bar-track"><div class="${barClass('bar-disk', m.disk_pct)}" style="width:${Math.min(100, m.disk_pct)}%"></div></div>
+    </div>
+    <div class="metrics-footer">
+      <span>RAM: ${esc(m.ram_text)}</span>
+      <span>Up: ${esc(m.uptime)}</span>
+    </div>
+  `;
 }
 
 function renderDevices() {
   const q = (document.getElementById('nodeSearch').value || '').toLowerCase();
-  const filtered = devicesCache.filter(d => d.name.toLowerCase().includes(q) || d.ip.includes(q));
-  const onlineCount = devicesCache.filter(d => d.online).length;
-
-  document.getElementById('statsBar').innerHTML = `
-    <div class="stat-pill"><strong>${devicesCache.length}</strong> Nodes</div>
-    <div class="stat-pill"><strong style="color:#86efac">${onlineCount}</strong> Online</div>
-    <div class="stat-pill"><strong style="color:#fca5a5">${devicesCache.length - onlineCount}</strong> Offline</div>
-  `;
+  const statusF = document.getElementById('statusFilter').value;
+  const filtered = devicesCache.filter(d => {
+    const matchText = d.name.toLowerCase().includes(q) || d.ip.includes(q) || (d.os || '').toLowerCase().includes(q);
+    if (!matchText) return false;
+    if (statusF === 'online') return d.online;
+    if (statusF === 'offline') return !d.online;
+    return true;
+  });
 
   const container = document.getElementById('devices');
   const prevOut = {};
@@ -630,7 +1005,7 @@ function renderDevices() {
 
   container.innerHTML = '';
   if (!filtered.length) {
-    container.innerHTML = `<div class="panel" style="grid-column:1/-1;text-align:center;color:var(--muted)">No nodes registered yet. Click <strong>+ Add Node</strong> in the top right to get started.</div>`;
+    container.innerHTML = `<div class="panel" style="grid-column:1/-1;text-align:center;color:var(--muted)">No matching nodes. Click <strong>+ Add Node</strong> to register a host.</div>`;
     return;
   }
 
@@ -638,46 +1013,61 @@ function renderDevices() {
     const snips = (settingsCache.custom_snippets || []).filter(s => s.os === 'all' || s.os === d.os);
     const runSnips = snips.filter(s => s.mode === 'run');
     const fillSnips = snips.filter(s => s.mode === 'fill');
+    const customCmd = d.custom_cmd || d.ai_cmd || '';
+    const customLabel = d.custom_cmd_label || 'Run Action';
 
     const card = document.createElement('div');
     card.className = 'card';
     card.innerHTML = `
       <div class="row">
         <div>
-          <strong style="font-size:1.05rem">${d.name}</strong>
-          <span style="font-size:0.72rem;color:#64748b;margin-left:6px">#${d.id}</span>
+          <strong style="font-size:1.02rem">${esc(d.name)}</strong>
+          <span style="font-size:0.71rem;color:var(--dim);margin-left:6px">#${esc(d.id)}</span>
         </div>
         <span class="badge ${d.online ? 'on' : 'off'}">
           <span class="dot"></span>${d.online ? `ONLINE • ${d.latency_ms}ms` : 'OFFLINE'}
         </span>
       </div>
-      <div class="meta">${d.ip}:${d.ssh_port || 22} • ${d.mac} • ${d.os.toUpperCase()}</div>
+      <div class="meta">${esc(d.ip)}:${d.ssh_port || 22} • ${esc(d.mac)} • ${esc((d.os || 'linux').toUpperCase())}</div>
+      <div class="metrics-box" id="metrics-${esc(d.id)}">
+        <div class="metrics-footer" style="border:none;padding:0;margin:0">
+          <span>${d.online ? 'Waiting for telemetry…' : 'Node offline — telemetry paused'}</span>
+          <span></span>
+        </div>
+      </div>
       <div class="row">
-        <button class="btn-wake" onclick="action('${d.id}','wake')">⚡ Wake</button>
-        <button class="btn-term" onclick="launchTerminalFor('${d.id}')">🖥 Terminal</button>
-        <button class="btn-off" onclick="action('${d.id}','shutdown')">⏻ Off</button>
-        ${d.ai_cmd ? `<button class="btn-ai" onclick="runAiCmd('${d.id}')">🤖 AI</button>` : ''}
-        <button onclick="openSftp('${d.id}')" title="SFTP Files">📁</button>
-        <button onclick="openNodeModal('${d.id}')" title="Edit Node">✏️</button>
-        <button onclick="delDevice('${d.id}')" title="Delete Node">🗑</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn-wake" onclick="action('${esc(d.id)}','wake')">⚡ Wake</button>
+          <button class="btn-term" onclick="launchTerminalFor('${esc(d.id)}')">🖥 SSH</button>
+          <button class="btn-warn" onclick="confirmAction('${esc(d.id)}','reboot','${esc(d.name)}')">↻ Reboot</button>
+          <button class="btn-off" onclick="confirmAction('${esc(d.id)}','shutdown','${esc(d.name)}')">⏻ Off</button>
+          ${customCmd ? `<button class="btn-accent" onclick="runCustomCmd('${esc(d.id)}')">▶ ${esc(customLabel)}</button>` : ''}
+        </div>
+        <div style="display:flex;gap:5px">
+          <button class="btn-icon" onclick="openSftp('${esc(d.id)}')" title="SFTP File Transfer">📁</button>
+          <button class="btn-icon" onclick="openNodeModal('${esc(d.id)}')" title="Edit Node">✏️</button>
+          <button class="btn-icon" onclick="delDevice('${esc(d.id)}')" title="Delete Node">🗑</button>
+        </div>
       </div>
-      ${runSnips.length ? `<div class="chip-label">Instant Run</div><div class="chips">${runSnips.map(s => `<button class="chip" onclick="triggerNodeSnippet('${d.id}', '${s.id}')">${s.label}</button>`).join('')}</div>` : ''}
-      ${fillSnips.length ? `<div class="chip-label">Type-For-Me Snippets</div><div class="chips">${fillSnips.map(s => `<button class="chip chip-fill" onclick="triggerNodeSnippet('${d.id}', '${s.id}')">${s.label}</button>`).join('')}</div>` : ''}
+      ${runSnips.length ? `<div class="chip-label">Instant Run</div><div class="chips">${runSnips.map(s => `<button class="chip" onclick="triggerNodeSnippet('${esc(d.id)}', '${esc(s.id)}')">${esc(s.label)}</button>`).join('')}</div>` : ''}
+      ${fillSnips.length ? `<div class="chip-label">Type-For-Me Snippets</div><div class="chips">${fillSnips.map(s => `<button class="chip chip-fill" onclick="triggerNodeSnippet('${esc(d.id)}', '${esc(s.id)}')">${esc(s.label)}</button>`).join('')}</div>` : ''}
       <div class="cmd-bar">
-        <input id="cmd-${d.id}" placeholder="Run SSH command (↑/↓ history)..." onkeydown="cmdKey(event, '${d.id}')">
-        <button onclick="streamCmd('${d.id}')">Run</button>
-        <button id="stop-${d.id}" class="btn-off" style="display:none" onclick="stopStream('${d.id}')">⏹</button>
+        <input id="cmd-${esc(d.id)}" placeholder="Run SSH command (↑/↓ history)..." onkeydown="cmdKey(event, '${esc(d.id)}')">
+        <button onclick="streamCmd('${esc(d.id)}')">Run</button>
+        <button id="stop-${esc(d.id)}" class="btn-off" style="display:none" onclick="stopStream('${esc(d.id)}')">⏹</button>
       </div>
-      <pre id="out-${d.id}">${prevOut[d.id] || 'Ready.'}</pre>
+      <pre id="out-${esc(d.id)}">${esc(prevOut[d.id] || 'Ready.')}</pre>
     `;
     container.appendChild(card);
     if (prevCmd[d.id]) document.getElementById('cmd-' + d.id).value = prevCmd[d.id];
+    if (d.online && metricsCache[d.id]) updateCardMetricsDOM(d.id, metricsCache[d.id]);
   }
 }
 
-function runAiCmd(devId) {
+function runCustomCmd(devId) {
   const d = devicesCache.find(x => x.id === devId);
-  if (d && d.ai_cmd) streamCmd(devId, d.ai_cmd);
+  const cmd = d && (d.custom_cmd || d.ai_cmd);
+  if (cmd) streamCmd(devId, cmd);
 }
 
 function triggerNodeSnippet(devId, snipId) {
@@ -728,8 +1118,10 @@ async function streamCmd(id, preset) {
   stopStream(id);
   const controller = new AbortController();
   activeStreams[id] = controller;
+  updateKpiStrip();
   stopBtn.style.display = 'inline-flex';
   out.textContent = `$ ${cmd}\n`;
+  logEvent(`Exec on #${id}: ${cmd}`, 'info');
 
   try {
     const res = await fetch(`/api/devices/${id}/exec_stream`, {
@@ -751,20 +1143,27 @@ async function streamCmd(id, preset) {
   } finally {
     delete activeStreams[id];
     stopBtn.style.display = 'none';
+    updateKpiStrip();
   }
 }
 
 function stopStream(id) {
-  if (activeStreams[id]) { activeStreams[id].abort(); delete activeStreams[id]; }
+  if (activeStreams[id]) { activeStreams[id].abort(); delete activeStreams[id]; updateKpiStrip(); }
+}
+
+function confirmAction(id, type, name) {
+  if (!confirm(`Are you sure you want to ${type.toUpperCase()} "${name}"?`)) return;
+  action(id, type);
 }
 
 async function action(id, type) {
   const out = document.getElementById('out-' + id);
-  out.textContent = `Executing ${type}...`;
+  if (out) out.textContent = `Executing ${type}...`;
   const res = await fetch(`/api/devices/${id}/${type}`, { method: 'POST' });
   const data = await res.json();
-  out.textContent = data.message || data.stdout || data.error || 'Done.';
+  if (out) out.textContent = data.message || data.stdout || data.error || 'Done.';
   toast(data.ok ? `${type.toUpperCase()} sent` : `Error: ${data.error}`);
+  logEvent(`${type.toUpperCase()} #${id}: ${data.ok ? 'OK' : data.error}`, data.ok ? 'ok' : 'err');
   setTimeout(() => loadDevices(true), 2500);
 }
 
@@ -773,6 +1172,7 @@ async function wakeAll() {
     await fetch(`/api/devices/${d.id}/wake`, { method: 'POST' });
   }
   toast(`Magic packets sent to ${devicesCache.length} nodes`);
+  logEvent(`Wake-on-LAN broadcast sent to ${devicesCache.length} nodes`, 'ok');
   setTimeout(() => loadDevices(true), 3000);
 }
 
@@ -790,7 +1190,8 @@ function openNodeModal(editId) {
     f.os.value = d.os;
     f.ssh_user.value = d.ssh_user || '';
     f.ssh_port.value = d.ssh_port || 22;
-    f.ai_cmd.value = d.ai_cmd || '';
+    f.custom_cmd_label.value = d.custom_cmd_label || '';
+    f.custom_cmd.value = d.custom_cmd || d.ai_cmd || '';
     f.ssh_pass.required = false;
   } else {
     document.getElementById('nodeModalTitle').textContent = '+ Register Network Node';
@@ -815,7 +1216,8 @@ document.getElementById('nodeForm').onsubmit = async (e) => {
   if (out.ok) {
     toggleModal('nodeModal', false);
     toast(id ? 'Node updated' : 'Node registered');
-    loadDevices(true);
+    logEvent(id ? `Updated node #${id}` : `Registered node ${data.name}`, 'ok');
+    refreshAll(true);
   }
 };
 
@@ -823,6 +1225,7 @@ async function delDevice(id) {
   if (!confirm('Remove this node?')) return;
   await fetch('/api/devices/' + id, { method: 'DELETE' });
   toast('Node removed');
+  logEvent(`Removed node #${id}`, 'info');
   loadDevices(true);
 }
 
@@ -830,24 +1233,23 @@ async function delDevice(id) {
 function updateTermNodeSelect() {
   const sel = document.getElementById('termNodeSelect');
   const prev = sel.value;
-  sel.innerHTML = devicesCache.map(d => `<option value="${d.id}">${d.name} (${d.ip}) ${d.online ? '●' : '○'}</option>`).join('');
+  sel.innerHTML = devicesCache.map(d => `<option value="${esc(d.id)}">${esc(d.name)} (${esc(d.ip)}) ${d.online ? '●' : '○'}</option>`).join('');
   if (prev && devicesCache.some(d => d.id === prev)) sel.value = prev;
 }
 
 function renderTermSnippets() {
   const snips = settingsCache.custom_snippets || [];
   document.getElementById('termSnippets').innerHTML =
-    '<span style="font-size:0.72rem;color:#64748b;margin-right:4px">QUICK TYPE:</span>' +
+    '<span style="font-size:0.71rem;color:var(--dim);margin-right:4px;font-weight:700">SNIPPETS:</span>' +
     snips.map((s, idx) =>
-      `<button class="chip ${s.mode === 'fill' ? 'chip-fill' : ''}" onclick="triggerTermSnippet(${idx})">${s.label}</button>`
+      `<button class="chip ${s.mode === 'fill' ? 'chip-fill' : ''}" onclick="triggerTermSnippet(${idx})">${esc(s.label)}</button>`
     ).join('');
 }
 
 function triggerTermSnippet(idx) {
   const s = (settingsCache.custom_snippets || [])[idx];
   if (!s) return;
-  const payload = s.mode === 'run' ? s.cmd + '\r' : s.cmd;
-  sendTermRaw(payload);
+  sendTermRaw(s.mode === 'run' ? s.cmd + '\r' : s.cmd);
 }
 
 function launchTerminalFor(devId) {
@@ -868,7 +1270,7 @@ async function connectSelectedTerminal() {
     rightClickSelectsWord: false,
     fontSize: parseInt(settingsCache.term_font_size || 14, 10),
     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-    theme: { background: '#050810', foreground: '#e2e8f0', cursor: '#38bdf8' }
+    theme: { background: '#04070e', foreground: '#e2e8f0', cursor: '#38bdf8' }
   });
   fitAddon = new FitAddon.FitAddon();
   term.loadAddon(fitAddon);
@@ -877,22 +1279,16 @@ async function connectSelectedTerminal() {
   term.focus();
   setTermBadge('CONNECTING', false);
 
-  // Copy on selection
   term.onSelectionChange(() => {
     const sel = term.getSelection();
-    if (sel && navigator.clipboard) {
-      navigator.clipboard.writeText(sel).catch(() => {});
-    }
+    if (sel && navigator.clipboard) navigator.clipboard.writeText(sel).catch(() => {});
   });
 
-  // Let browser native Ctrl+V / Cmd+V paste directly into xterm (works over HTTP without double-paste)
   term.attachCustomKeyEventHandler((ev) => {
-    if (ev.type === 'keydown' && (ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') {
-      return false;
-    }
+    if (ev.type === 'keydown' && (ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') return false;
     if (ev.type === 'keydown' && (ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'c' && term.hasSelection()) {
       ev.preventDefault();
-      navigator.clipboard.writeText(term.getSelection()).catch(() => {});
+      if (navigator.clipboard) navigator.clipboard.writeText(term.getSelection()).catch(() => {});
       term.clearSelection();
       toast('Copied selection');
       return false;
@@ -900,11 +1296,7 @@ async function connectSelectedTerminal() {
     return true;
   });
 
-  // Right-click inside terminal pastes clipboard
-  container.oncontextmenu = (e) => {
-    e.preventDefault();
-    pasteToTerminal();
-  };
+  container.oncontextmenu = (e) => { e.preventDefault(); pasteToTerminal(); };
 
   const res = await fetch(`/api/devices/${devId}/term/start`, {
     method: 'POST',
@@ -915,11 +1307,14 @@ async function connectSelectedTerminal() {
   if (!data.ok) {
     term.writeln(`\r\n\x1b[31mConnection failed: ${data.error}\x1b[0m`);
     setTermBadge('FAILED', false);
+    logEvent(`SSH terminal failed on #${devId}: ${data.error}`, 'err');
     return;
   }
 
   currentSid = data.sid;
+  updateKpiStrip();
   setTermBadge('LIVE PTY', true);
+  logEvent(`Opened live SSH terminal on #${devId}`, 'ok');
   termEventSource = new EventSource(`/api/term/${currentSid}/stream`);
   termEventSource.onmessage = (e) => {
     const payload = JSON.parse(e.data);
@@ -928,6 +1323,8 @@ async function connectSelectedTerminal() {
       term.writeln('\r\n\x1b[33m[Session Closed]\x1b[0m');
       setTermBadge('CLOSED', false);
       termEventSource.close();
+      currentSid = null;
+      updateKpiStrip();
     }
   };
   term.onData((input) => sendTermRaw(input.replace(/\r?\n/g, '\r')));
@@ -939,13 +1336,8 @@ async function pasteToTerminal() {
   if (navigator.clipboard && navigator.clipboard.readText) {
     try {
       const text = await navigator.clipboard.readText();
-      if (text) {
-        sendTermRaw(text.replace(/\r?\n/g, '\r'));
-        return;
-      }
-    } catch (err) {
-      // Browser blocked clipboard read over HTTP -> open manual paste dialog
-    }
+      if (text) { sendTermRaw(text.replace(/\r?\n/g, '\r')); return; }
+    } catch (_) {}
   }
   document.getElementById('manualPasteBox').value = '';
   toggleModal('pasteModal', true);
@@ -961,7 +1353,7 @@ function submitManualPaste() {
 function setTermBadge(label, ok) {
   const b = document.getElementById('termStatus');
   b.className = 'badge ' + (ok ? 'on' : 'off');
-  b.innerHTML = `<span class="dot"></span>${label}`;
+  b.innerHTML = `<span class="dot"></span>${esc(label)}`;
 }
 
 function sendTermRaw(str) {
@@ -979,8 +1371,7 @@ function sendTermRaw(str) {
 
 function adjustFont(delta) {
   if (!term) return;
-  const next = Math.min(24, Math.max(10, term.options.fontSize + delta));
-  term.options.fontSize = next;
+  term.options.fontSize = Math.min(24, Math.max(10, term.options.fontSize + delta));
   handleTermResize();
 }
 
@@ -1000,17 +1391,23 @@ async function disconnectTerminal() {
   if (currentSid) {
     await fetch(`/api/term/${currentSid}/close`, { method: 'POST' });
     currentSid = null;
+    updateKpiStrip();
   }
   setTermBadge('IDLE', false);
 }
 
+window.addEventListener('beforeunload', () => {
+  if (currentSid) navigator.sendBeacon(`/api/term/${currentSid}/close`);
+});
+
 // ==================== SETTINGS & SNIPPETS ====================
 async function saveGeneralSettings() {
   settingsCache.refresh_seconds = parseInt(document.getElementById('setRefresh').value, 10) || 15;
+  settingsCache.metrics_seconds = parseInt(document.getElementById('setMetrics').value, 10) || 20;
   settingsCache.default_ssh_port = parseInt(document.getElementById('setSshPort').value, 10) || 22;
   settingsCache.term_font_size = parseInt(document.getElementById('setFontSize').value, 10) || 14;
   await fetch('/api/settings', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(settingsCache) });
-  resetRefreshTimer();
+  resetTimers();
   toast('Settings saved');
 }
 
@@ -1018,8 +1415,8 @@ function renderSnippetsSettings() {
   const el = document.getElementById('snippetsList');
   el.innerHTML = (settingsCache.custom_snippets || []).map(s => `
     <div class="snip-row">
-      <div><strong>${s.label}</strong> <code style="color:#7dd3fc;margin-left:8px">${s.cmd}</code> <span class="meta">(${s.mode} • ${s.os})</span></div>
-      <button class="btn-off" style="padding:4px 8px;font-size:0.74rem" onclick="removeSnippet('${s.id}')">Remove</button>
+      <div><strong>${esc(s.label)}</strong> <code style="color:#7dd3fc;margin-left:8px">${esc(s.cmd)}</code> <span class="meta">(${esc(s.mode)} • ${esc(s.os)})</span></div>
+      <button class="btn-off" style="padding:4px 8px;font-size:0.74rem" onclick="removeSnippet('${esc(s.id)}')">Remove</button>
     </div>
   `).join('');
 }
@@ -1060,7 +1457,7 @@ async function importBackup() {
   const res = await fetch('/api/backup/import', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: text });
   const data = await res.json();
   toast(data.ok ? `Imported ${data.count} nodes` : `Import failed: ${data.error}`);
-  loadDevices(true);
+  refreshAll(true);
 }
 
 // ==================== SFTP ====================
@@ -1081,11 +1478,15 @@ document.getElementById('uploadForm').onsubmit = async (e) => {
   const res = await fetch(`/api/devices/${currentSftpId}/sftp/upload`, { method: 'POST', body: fd });
   const data = await res.json();
   document.getElementById('sftpOut').textContent = data.ok ? `Uploaded to ${data.path}` : `Error: ${data.error}`;
+  logEvent(`SFTP upload to #${currentSftpId}: ${data.ok ? data.path : data.error}`, data.ok ? 'ok' : 'err');
 };
 
 function downloadSftp() {
   const p = document.getElementById('sftpDownloadPath').value.trim();
-  if (p) window.open(`/api/devices/${currentSftpId}/sftp/download?path=${encodeURIComponent(p)}`, '_blank');
+  if (p) {
+    logEvent(`SFTP download requested from #${currentSftpId}: ${p}`, 'info');
+    window.open(`/api/devices/${currentSftpId}/sftp/download?path=${encodeURIComponent(p)}`, '_blank');
+  }
 }
 
 init();
@@ -1128,28 +1529,42 @@ def import_backup():
 @app.route("/api/devices", methods=["GET"])
 def get_devices():
     devices = load_devices()
-    safe_list = []
-    for d in devices:
+
+    def build_entry(d):
         port = int(d.get("ssh_port", 22))
         online, latency_ms = probe_node(d["ip"], port)
-        safe_list.append({
+        return {
             "id": d["id"],
             "name": d["name"],
             "ip": d["ip"],
             "mac": d["mac"],
-            "os": d.get("os", "windows"),
+            "os": d.get("os", "linux"),
             "ssh_user": d.get("ssh_user", ""),
             "ssh_port": port,
-            "ai_cmd": d.get("ai_cmd", ""),
+            "custom_cmd_label": d.get("custom_cmd_label", ""),
+            "custom_cmd": d.get("custom_cmd") or d.get("ai_cmd", ""),
             "online": online,
             "latency_ms": latency_ms,
-        })
+        }
+
+    if not devices:
+        return jsonify([])
+    with ThreadPoolExecutor(max_workers=min(16, len(devices))) as pool:
+        safe_list = list(pool.map(build_entry, devices))
     return jsonify(safe_list)
+
+
+@app.route("/api/devices/<dev_id>/metrics", methods=["GET"])
+def device_metrics(dev_id):
+    device = next((d for d in load_devices() if d["id"] == dev_id), None)
+    if not device:
+        return jsonify({"ok": False, "error": "Device not found"}), 404
+    return jsonify(fetch_node_metrics(device))
 
 
 @app.route("/api/devices", methods=["POST"])
 def add_device():
-    data = request.get_json()
+    data = request.get_json() or {}
     devices = load_devices()
     data["id"] = str(uuid.uuid4())[:8]
     data["ssh_port"] = int(data.get("ssh_port") or 22)
@@ -1160,11 +1575,11 @@ def add_device():
 
 @app.route("/api/devices/<dev_id>", methods=["PUT"])
 def update_device(dev_id):
-    data = request.get_json()
+    data = request.get_json() or {}
     devices = load_devices()
     for d in devices:
         if d["id"] == dev_id:
-            for k in ("name", "ip", "mac", "os", "ssh_user", "ai_cmd"):
+            for k in ("name", "ip", "mac", "os", "ssh_user", "custom_cmd", "custom_cmd_label"):
                 if k in data:
                     d[k] = data[k]
             if data.get("ssh_port"):
@@ -1187,8 +1602,23 @@ def wake_device(dev_id):
     device = next((d for d in load_devices() if d["id"] == dev_id), None)
     if not device:
         return jsonify({"ok": False, "error": "Device not found"}), 404
-    send_magic_packet(device["mac"])
-    return jsonify({"ok": True, "message": f"Magic packet sent to {device['mac']}"})
+    mac = (device.get("mac") or "").strip()
+    if not re.match(r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$", mac):
+        return jsonify({"ok": False, "error": f"Invalid MAC address: {mac}"}), 400
+    try:
+        send_magic_packet(mac)
+        return jsonify({"ok": True, "message": f"Magic packet sent to {mac}"})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.route("/api/devices/<dev_id>/reboot", methods=["POST"])
+def reboot_device(dev_id):
+    device = next((d for d in load_devices() if d["id"] == dev_id), None)
+    if not device:
+        return jsonify({"ok": False, "error": "Device not found"}), 404
+    cmd = "shutdown /r /t 0" if device.get("os") == "windows" else "sudo -n reboot"
+    return jsonify(run_ssh(device, cmd))
 
 
 @app.route("/api/devices/<dev_id>/shutdown", methods=["POST"])
