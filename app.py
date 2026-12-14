@@ -11,25 +11,64 @@ import paramiko
 from wakeonlan import send_magic_packet
 
 app = Flask(__name__)
-DATA_FILE = "/data/devices.json"
+DATA_DIR = "/data"
+DATA_FILE = os.path.join(DATA_DIR, "devices.json")
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 PORT = int(os.environ.get("PORT", 47291))
 
-# Active interactive PTY SSH sessions: sid -> dict
+DEFAULT_SETTINGS = {
+    "refresh_seconds": 15,
+    "default_ssh_port": 22,
+    "term_font_size": 14,
+    "custom_snippets": [
+        {"id": "snip1", "label": "Ollama Pull …", "cmd": "ollama pull ", "mode": "fill", "os": "all"},
+        {"id": "snip2", "label": "Ollama Run …", "cmd": "ollama run ", "mode": "fill", "os": "all"},
+        {"id": "snip3", "label": "Ollama RM …", "cmd": "ollama rm ", "mode": "fill", "os": "all"},
+        {"id": "snip4", "label": "Taskkill …", "cmd": "taskkill /F /IM ", "mode": "fill", "os": "windows"},
+        {"id": "snip5", "label": "Docker Logs …", "cmd": "docker logs -f --tail 50 ", "mode": "fill", "os": "linux"},
+        {"id": "snip6", "label": "GPU Status", "cmd": "nvidia-smi", "mode": "run", "os": "all"},
+        {"id": "snip7", "label": "Ollama PS", "cmd": "ollama ps", "mode": "run", "os": "all"},
+        {"id": "snip8", "label": "Ollama List", "cmd": "ollama list", "mode": "run", "os": "all"},
+    ],
+}
+
 TERM_SESSIONS = {}
 TERM_LOCK = threading.Lock()
 
 
+def load_json(path, default):
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2)
+
+
 def load_devices():
-    if not os.path.exists(DATA_FILE):
-        return []
-    with open(DATA_FILE, "r") as f:
-        return json.load(f)
+    return load_json(DATA_FILE, [])
 
 
 def save_devices(devices):
-    os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
-    with open(DATA_FILE, "w") as f:
-        json.dump(devices, f, indent=2)
+    save_json(DATA_FILE, devices)
+
+
+def load_settings():
+    saved = load_json(SETTINGS_FILE, {})
+    merged = dict(DEFAULT_SETTINGS)
+    merged.update(saved)
+    return merged
+
+
+def save_settings(settings):
+    save_json(SETTINGS_FILE, settings)
 
 
 def probe_node(ip, port=22, timeout=0.8):
@@ -75,35 +114,34 @@ def cleanup_term_session(sid):
         sess = TERM_SESSIONS.pop(sid, None)
     if sess:
         sess["alive"] = False
-        try:
-            sess["channel"].close()
-        except Exception:
-            pass
-        try:
-            sess["client"].close()
-        except Exception:
-            pass
+        for obj in (sess.get("channel"), sess.get("client")):
+            try:
+                if obj:
+                    obj.close()
+            except Exception:
+                pass
 
 
-HTML = """<!DOCTYPE html>
+HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>JFLanCont • LAN Node &amp; Live SSH Controller</title>
+<title>JFLanCont v2 • LAN Node &amp; Live SSH Controller</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css">
 <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
 <style>
   :root {
-    --bg: #090d16;
-    --surface: #111827;
+    --bg: #070b14;
+    --surface: #0f172a;
     --surface-2: #1e293b;
-    --border: #283548;
+    --surface-3: #0b1120;
+    --border: #233044;
     --text: #f1f5f9;
     --muted: #94a3b8;
     --accent: #38bdf8;
-    --accent-2: #2563eb;
+    --accent-2: #6366f1;
     --green: #22c55e;
     --red: #ef4444;
     --amber: #f59e0b;
@@ -112,48 +150,58 @@ HTML = """<!DOCTYPE html>
   * { box-sizing: border-box; }
   body {
     font-family: 'Inter', system-ui, -apple-system, sans-serif;
-    background: radial-gradient(circle at top right, #132238 0%, var(--bg) 48%);
+    background: radial-gradient(circle at top right, #162442 0%, var(--bg) 52%);
     color: var(--text);
     margin: 0;
     min-height: 100vh;
+    display: flex;
+    flex-direction: column;
   }
   header {
     display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-    padding: 16px 26px; border-bottom: 1px solid var(--border);
-    background: rgba(17, 24, 39, 0.88); backdrop-filter: blur(10px);
-    position: sticky; top: 0; z-index: 20; gap: 12px;
+    padding: 14px 26px; border-bottom: 1px solid var(--border);
+    background: rgba(15, 23, 42, 0.9); backdrop-filter: blur(12px);
+    position: sticky; top: 0; z-index: 30; gap: 14px;
   }
   .brand { display: flex; align-items: center; gap: 12px; }
   .logo {
     width: 38px; height: 38px; border-radius: 10px;
     background: linear-gradient(135deg, var(--accent), var(--accent-2));
-    display: grid; place-items: center; font-weight: 800; color: #fff; font-size: 1.1rem;
-    box-shadow: 0 4px 16px rgba(56, 189, 248, 0.3);
+    display: grid; place-items: center; font-weight: 800; color: #fff; font-size: 1.05rem;
+    box-shadow: 0 4px 18px rgba(56, 189, 248, 0.3);
   }
-  .brand h1 { margin: 0; font-size: 1.2rem; letter-spacing: -0.02em; }
-  .brand span { font-size: 0.8rem; color: var(--muted); }
-  .nav-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-  main { max-width: 1340px; margin: 0 auto; padding: 22px; }
-  .stats { display: flex; gap: 12px; margin-bottom: 18px; flex-wrap: wrap; }
+  .brand h1 { margin: 0; font-size: 1.15rem; letter-spacing: -0.02em; }
+  .brand span { font-size: 0.76rem; color: var(--muted); }
+  .tabs { display: flex; gap: 6px; background: var(--surface-3); padding: 4px; border-radius: 10px; border: 1px solid var(--border); }
+  .tab-btn {
+    background: transparent; border: none; color: var(--muted); padding: 7px 14px;
+    border-radius: 7px; font-size: 0.84rem; font-weight: 600; cursor: pointer;
+  }
+  .tab-btn:hover { color: var(--text); background: rgba(255,255,255,0.04); }
+  .tab-btn.active { background: linear-gradient(135deg, rgba(56,189,248,0.22), rgba(99,102,241,0.22)); color: #fff; border: 1px solid rgba(56,189,248,0.35); }
+  .nav-actions { display: flex; gap: 8px; align-items: center; }
+
+  main { max-width: 1380px; width: 100%; margin: 0 auto; padding: 22px; flex: 1; }
+  .view { display: none; }
+  .view.active { display: block; }
+
+  .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
+  .stats { display: flex; gap: 10px; flex-wrap: wrap; }
   .stat-pill {
     background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
-    padding: 9px 15px; font-size: 0.84rem; color: var(--muted);
+    padding: 8px 14px; font-size: 0.83rem; color: var(--muted);
   }
-  .stat-pill strong { color: var(--text); font-size: 0.98rem; margin-right: 4px; }
-  .panel {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
-    padding: 16px 18px; margin-bottom: 20px; box-shadow: 0 10px 30px rgba(0,0,0,0.25);
+  .stat-pill strong { color: var(--text); margin-right: 4px; }
+
+  input, select, button, textarea {
+    background: var(--surface-3); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 12px; font-size: 0.85rem; transition: 0.15s ease;
+    font-family: inherit;
   }
-  .panel-title { font-size: 0.88rem; font-weight: 700; color: var(--accent); margin: 0 0 12px; text-transform: uppercase; letter-spacing: 0.05em; display: flex; justify-content: space-between; align-items: center; }
-  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 9px; }
-  input, select, button {
-    background: #0b1120; color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 8px 11px; font-size: 0.85rem; transition: 0.15s ease;
-  }
-  input:focus, select:focus { outline: none; border-color: var(--accent); }
-  button { cursor: pointer; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  button { cursor: pointer; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
   button:hover { border-color: #475569; background: var(--surface-2); }
-  .btn-primary { background: linear-gradient(135deg, #0284c7, #2563eb); border: none; color: #fff; }
+  .btn-primary { background: linear-gradient(135deg, #0284c7, #4f46e5); border: none; color: #fff; }
   .btn-primary:hover { filter: brightness(1.1); }
   .btn-wake { background: rgba(34, 197, 94, 0.14); border-color: rgba(34, 197, 94, 0.38); color: #86efac; }
   .btn-wake:hover { background: rgba(34, 197, 94, 0.25); }
@@ -163,14 +211,15 @@ HTML = """<!DOCTYPE html>
   .btn-ai:hover { background: rgba(56, 189, 248, 0.25); }
   .btn-term { background: rgba(168, 85, 247, 0.16); border-color: rgba(168, 85, 247, 0.42); color: #d8b4fe; }
   .btn-term:hover { background: rgba(168, 85, 247, 0.28); }
+
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(410px, 1fr)); gap: 18px; }
   .card {
     background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
     padding: 18px; display: flex; flex-direction: column; gap: 11px;
-    transition: transform 0.15s ease, border-color 0.15s ease;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.25);
   }
-  .card:hover { border-color: #3b4f6b; }
-  .row { display: flex; justify-content: space-between; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .card:hover { border-color: #364966; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   .badge {
     display: inline-flex; align-items: center; gap: 6px;
     padding: 4px 10px; border-radius: 999px; font-size: 0.72rem; font-weight: 700;
@@ -181,55 +230,72 @@ HTML = """<!DOCTYPE html>
   .off { background: rgba(239, 68, 68, 0.12); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.28); }
   .off .dot { background: var(--red); }
   .meta { font-size: 0.78rem; color: var(--muted); font-family: ui-monospace, monospace; }
-  .chip-group-label { font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.06em; color: #64748b; margin-bottom: -5px; }
+  .chip-label { font-size: 0.67rem; text-transform: uppercase; letter-spacing: 0.06em; color: #64748b; margin-bottom: -5px; }
   .chips { display: flex; gap: 6px; flex-wrap: wrap; }
   .chip {
     font-size: 0.73rem; padding: 4px 8px; border-radius: 6px;
-    background: #0b1120; border: 1px solid var(--border); color: var(--muted);
+    background: var(--surface-3); border: 1px solid var(--border); color: var(--muted);
   }
   .chip:hover { color: var(--text); border-color: var(--accent); }
-  .chip-fill {
-    border-style: dashed; border-color: rgba(56, 189, 248, 0.4); color: #7dd3fc;
-  }
-  .chip-fill:hover { background: rgba(56, 189, 248, 0.14); border-style: solid; }
+  .chip-fill { border-style: dashed; border-color: rgba(56, 189, 248, 0.42); color: #7dd3fc; }
+  .chip-fill:hover { background: rgba(56, 189, 248, 0.15); border-style: solid; }
   .cmd-bar { display: flex; gap: 6px; }
   .cmd-bar input { flex: 1; font-family: ui-monospace, monospace; font-size: 0.81rem; }
   pre {
     background: #050810; border: 1px solid #1e293b; padding: 10px 12px;
-    border-radius: 8px; overflow: auto; font-size: 0.77rem; max-height: 190px; min-height: 54px;
-    white-space: pre-wrap; margin: 0; color: #cbd5e1; font-family: ui-monospace, monospace;
-    line-height: 1.4;
+    border-radius: 8px; overflow: auto; font-size: 0.77rem; max-height: 195px; min-height: 54px;
+    white-space: pre-wrap; margin: 0; color: #cbd5e1; font-family: ui-monospace, monospace; line-height: 1.42;
   }
+
+  /* Live Terminal Workspace */
+  .term-shell {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    padding: 16px; display: flex; flex-direction: column; gap: 10px; height: calc(100vh - 135px);
+  }
+  .term-toolbar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+  #xtermContainer { flex: 1; background: #050810; border: 1px solid var(--border); border-radius: 10px; padding: 8px; overflow: hidden; }
+
+  /* Docs & Settings Panels */
+  .panel {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    padding: 20px; margin-bottom: 18px;
+  }
+  .panel h2 { margin: 0 0 12px; font-size: 1.05rem; color: var(--accent); }
+  .panel h3 { margin: 16px 0 8px; font-size: 0.92rem; color: #e2e8f0; }
+  .panel p, .panel li { font-size: 0.87rem; color: var(--muted); line-height: 1.6; }
+  .code-wrap { position: relative; margin: 8px 0; }
+  .code-box {
+    background: #050810; border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px 14px; font-family: ui-monospace, monospace; font-size: 0.8rem;
+    color: #7dd3fc; overflow-x: auto; white-space: pre;
+  }
+  .copy-btn { position: absolute; top: 8px; right: 8px; font-size: 0.72rem; padding: 4px 8px; }
+  .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 0.78rem; color: var(--muted); font-weight: 600; }
+  .snip-row { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; background: var(--surface-3); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 6px; gap: 10px; flex-wrap: wrap; }
+
   /* Modals */
   .modal-backdrop {
-    display: none; position: fixed; inset: 0; background: rgba(2, 6, 23, 0.84);
+    display: none; position: fixed; inset: 0; background: rgba(2, 6, 23, 0.82);
     backdrop-filter: blur(4px); z-index: 50; place-items: center; padding: 18px;
   }
   .modal-backdrop.open { display: grid; }
   .modal {
     background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
-    max-width: 780px; width: 100%; max-height: 88vh; overflow-y: auto; padding: 22px;
+    max-width: 600px; width: 100%; max-height: 88vh; overflow-y: auto; padding: 22px;
   }
-  .modal-wide {
-    max-width: 1120px; width: 96vw; height: 86vh; display: flex; flex-direction: column;
-    overflow: hidden; padding: 16px;
+  .modal-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+  .modal-grid .full { grid-column: 1 / -1; }
+
+  /* Toast */
+  #toast {
+    position: fixed; bottom: 22px; right: 22px; z-index: 80;
+    background: var(--surface-2); border: 1px solid var(--accent); color: #fff;
+    padding: 10px 16px; border-radius: 10px; font-size: 0.84rem; font-weight: 600;
+    box-shadow: 0 12px 30px rgba(0,0,0,0.45); opacity: 0; pointer-events: none; transition: 0.2s ease;
   }
-  .modal h2 { margin: 0; color: var(--accent); font-size: 1.15rem; }
-  .modal h3 { margin: 18px 0 6px; font-size: 0.96rem; color: #e2e8f0; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
-  .modal p, .modal li { font-size: 0.86rem; color: var(--muted); line-height: 1.55; }
-  .code-box {
-    background: #050810; border: 1px solid var(--border); border-radius: 8px;
-    padding: 10px 12px; font-family: ui-monospace, monospace; font-size: 0.79rem;
-    color: #7dd3fc; overflow-x: auto; margin: 6px 0; white-space: pre;
-  }
-  .term-toolbar {
-    display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
-    padding: 10px 0; border-bottom: 1px solid var(--border); margin-bottom: 10px;
-  }
-  #xtermContainer {
-    flex: 1; background: #050810; border: 1px solid var(--border);
-    border-radius: 10px; padding: 8px; overflow: hidden;
-  }
+  #toast.show { opacity: 1; transform: translateY(-4px); }
 </style>
 </head>
 <body>
@@ -238,141 +304,246 @@ HTML = """<!DOCTYPE html>
       <div class="logo">JF</div>
       <div>
         <h1>JFLanCont</h1>
-        <span>LAN Node, Live SSH Terminal &amp; AI Controller</span>
+        <span>LAN Node, Live SSH &amp; AI Controller</span>
       </div>
     </div>
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab('nodes', this)">Nodes</button>
+      <button class="tab-btn" onclick="switchTab('terminal', this)">Live Terminal</button>
+      <button class="tab-btn" onclick="switchTab('docs', this)">Setup &amp; Docs</button>
+      <button class="tab-btn" onclick="switchTab('settings', this)">Settings</button>
+    </div>
     <div class="nav-actions">
-      <button onclick="load()">↻ Refresh</button>
-      <button class="btn-ai" onclick="toggleModal('docsModal', true)">📘 Docs &amp; Setup</button>
+      <button onclick="loadDevices()">↻ Refresh</button>
+      <button class="btn-primary" onclick="openNodeModal()">+ Add Node</button>
     </div>
   </header>
 
   <main>
-    <div class="stats" id="statsBar"></div>
-
-    <div class="panel">
-      <div class="panel-title">
-        <span id="formTitle">+ Register Network Node</span>
-        <button id="cancelEditBtn" style="display:none;font-size:0.74rem;padding:4px 9px" onclick="resetForm()">Cancel Edit</button>
+    <!-- ==================== VIEW 1: NODES DASHBOARD ==================== -->
+    <section id="view-nodes" class="view active">
+      <div class="toolbar">
+        <div class="stats" id="statsBar"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input id="nodeSearch" placeholder="Filter nodes by name or IP..." oninput="renderDevices()" style="min-width:220px">
+          <button class="btn-wake" onclick="wakeAll()">⚡ Wake All</button>
+        </div>
       </div>
-      <form id="addForm" class="form-grid">
-        <input type="hidden" name="id" id="editId">
-        <input name="name" placeholder="Name (e.g. Desktop-RTX)" required>
-        <input name="ip" placeholder="IP (e.g. 192.168.1.50)" required>
-        <input name="mac" placeholder="MAC (AA:BB:CC:DD:EE:FF)" required>
-        <select name="os">
-          <option value="windows">Windows</option>
-          <option value="linux">Linux</option>
-        </select>
-        <input name="ssh_user" placeholder="SSH Username" required>
-        <input name="ssh_pass" type="password" placeholder="SSH Password (leave blank to keep)" id="sshPassInput" required>
-        <input name="ai_cmd" placeholder="Start AI Cmd (optional)">
-        <button type="submit" class="btn-primary" id="submitBtn">Add Node</button>
-      </form>
-    </div>
+      <div id="devices" class="grid"></div>
+    </section>
 
-    <div id="devices" class="grid"></div>
+    <!-- ==================== VIEW 2: LIVE PTY TERMINAL ==================== -->
+    <section id="view-terminal" class="view">
+      <div class="term-shell">
+        <div class="row">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <select id="termNodeSelect" style="min-width:220px"></select>
+            <button class="btn-primary" onclick="connectSelectedTerminal()">Connect SSH</button>
+            <button class="btn-off" onclick="disconnectTerminal()">Disconnect</button>
+            <span id="termStatus" class="badge off"><span class="dot"></span>IDLE</span>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <button class="chip" onclick="sendTermRaw('\x03')">Ctrl+C</button>
+            <button class="chip" onclick="sendTermRaw('\x0c')">Clear</button>
+            <button class="chip" onclick="adjustFont(-1)">A-</button>
+            <button class="chip" onclick="adjustFont(1)">A+</button>
+          </div>
+        </div>
+        <div class="term-toolbar" id="termSnippets"></div>
+        <div id="xtermContainer"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: SETUP GUIDE & DOCS ==================== -->
+    <section id="view-docs" class="view">
+      <div class="panel">
+        <h2>1. Prepare a Windows Target PC (OpenSSH + Ollama LAN)</h2>
+        <p>Run these commands once in <strong>PowerShell (Administrator)</strong> on your Windows PC so <code>Serverdog</code> can wake it, open live SSH terminals, and route Open WebUI requests to its GPU:</p>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <div class="code-box">Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+Start-Service sshd
+Set-Service -Name sshd -StartupType Automatic
+New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22
+[System.Environment]::SetEnvironmentVariable("OLLAMA_HOST", "0.0.0.0:11434", "Machine")
+[System.Environment]::SetEnvironmentVariable("OLLAMA_FLASH_ATTENTION", "1", "Machine")
+[System.Environment]::SetEnvironmentVariable("OLLAMA_KV_CACHE_TYPE", "q8_0", "Machine")
+New-NetFirewallRule -Name "Ollama-LAN-In" -DisplayName "Ollama LAN API (11434)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 11434</div>
+        </div>
+        <h3>Wake-on-LAN Checklist</h3>
+        <ul>
+          <li><strong>BIOS:</strong> Enable <em>Wake on LAN / Power on by PCI-E</em> and disable <em>ErP Ready</em>.</li>
+          <li><strong>Device Manager:</strong> Open your Ethernet or Wi-Fi adapter properties → <em>Power Management</em> → check <strong>Allow this device to wake the computer</strong> and <strong>Only allow a magic packet</strong>.</li>
+          <li><strong>Recommended Start AI Command:</strong> <code>powershell -Command "Start-Process ollama -ArgumentList 'serve' -WindowStyle Hidden"</code></li>
+        </ul>
+      </div>
+
+      <div class="panel">
+        <h2>2. REST API Reference (For Scripts, n8n &amp; Open WebUI Agents)</h2>
+        <p>Automate any registered node using its 8-character <strong>Node ID</strong> shown on each card:</p>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <div class="code-box">GET  http://127.0.0.1:{{ port }}/api/devices
+POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/wake
+POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/shutdown
+POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/exec   {"command": "nvidia-smi"}</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 4: SETTINGS ==================== -->
+    <section id="view-settings" class="view">
+      <div class="panel">
+        <h2>General &amp; Terminal Preferences</h2>
+        <div class="settings-grid">
+          <div class="field">
+            <label>Auto-Refresh Interval (seconds)</label>
+            <input type="number" id="setRefresh" min="5" max="300">
+          </div>
+          <div class="field">
+            <label>Default SSH Port</label>
+            <input type="number" id="setSshPort" min="1" max="65535">
+          </div>
+          <div class="field">
+            <label>Terminal Font Size (px)</label>
+            <input type="number" id="setFontSize" min="10" max="24">
+          </div>
+        </div>
+        <div style="margin-top:14px">
+          <button class="btn-primary" onclick="saveGeneralSettings()">Save Preferences</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>Custom Quick-Command Snippets</h2>
+        <p><strong>Fill-In</strong> snippets type the prefix into your command bar or live terminal without pressing Enter. <strong>Instant Run</strong> snippets execute immediately.</p>
+        <div class="settings-grid" style="margin-bottom:12px">
+          <input id="snipLabel" placeholder="Label (e.g. Pull Qwen)">
+          <input id="snipCmd" placeholder="Command (e.g. ollama pull )">
+          <select id="snipMode">
+            <option value="fill">Fill-In (Type for me)</option>
+            <option value="run">Instant Run</option>
+          </select>
+          <select id="snipOs">
+            <option value="all">All OS</option>
+            <option value="windows">Windows Only</option>
+            <option value="linux">Linux Only</option>
+          </select>
+        </div>
+        <button class="btn-ai" onclick="addSnippet()" style="margin-bottom:14px">+ Add Snippet</button>
+        <div id="snippetsList"></div>
+      </div>
+
+      <div class="panel">
+        <h2>Backup &amp; Restore Nodes</h2>
+        <div style="display:flex;gap:10px;flex-wrap:wrap">
+          <button class="btn-ai" onclick="window.open('/api/backup/export','_blank')">⬇ Export devices.json</button>
+          <input type="file" id="importFile" accept=".json">
+          <button onclick="importBackup()">⬆ Import Backup</button>
+        </div>
+      </div>
+    </section>
   </main>
 
-  <!-- Live Interactive PTY Terminal Modal -->
-  <div id="termModal" class="modal-backdrop">
-    <div class="modal modal-wide">
+  <!-- Add / Edit Node Modal -->
+  <div id="nodeModal" class="modal-backdrop" onclick="if(event.target===this)toggleModal('nodeModal',false)">
+    <div class="modal">
       <div class="row">
-        <div style="display:flex;align-items:center;gap:10px">
-          <h2 id="termTitle">🖥 Live SSH Terminal</h2>
-          <span id="termStatus" class="badge off"><span class="dot"></span>CONNECTING</span>
-        </div>
-        <div style="display:flex;gap:6px">
-          <button class="chip" onclick="sendTermRaw('\\x03')" title="Send Ctrl+C">Ctrl+C</button>
-          <button class="chip" onclick="sendTermRaw('\\x0c')" title="Clear screen">Clear</button>
-          <button class="btn-off" onclick="closeTerminal()">✕ Disconnect</button>
-        </div>
+        <h2 id="nodeModalTitle" style="margin:0;color:var(--accent)">+ Register Network Node</h2>
+        <button onclick="toggleModal('nodeModal',false)">✕</button>
       </div>
-      <div class="term-toolbar" id="termSnippets"></div>
-      <div id="xtermContainer"></div>
+      <form id="nodeForm" class="modal-grid">
+        <input type="hidden" name="id" id="nodeId">
+        <div class="field"><label>Node Name</label><input name="name" placeholder="Desktop-RTX5070" required></div>
+        <div class="field"><label>OS</label>
+          <select name="os"><option value="windows">Windows</option><option value="linux">Linux</option></select>
+        </div>
+        <div class="field"><label>IP Address</label><input name="ip" placeholder="192.168.1.50" required></div>
+        <div class="field"><label>MAC Address</label><input name="mac" placeholder="AA:BB:CC:DD:EE:FF" required></div>
+        <div class="field"><label>SSH Username</label><input name="ssh_user" placeholder="disco" required></div>
+        <div class="field"><label>SSH Port</label><input name="ssh_port" type="number" value="22" required></div>
+        <div class="field full"><label>SSH Password</label><input name="ssh_pass" type="password" id="nodePass" placeholder="Password (leave blank when editing to keep)"></div>
+        <div class="field full"><label>Start AI Command (Optional)</label><input name="ai_cmd" placeholder="powershell -Command &quot;Start-Process ollama -ArgumentList 'serve' -WindowStyle Hidden&quot;"></div>
+        <div class="full" style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
+          <button type="button" onclick="toggleModal('nodeModal',false)">Cancel</button>
+          <button type="submit" class="btn-primary" id="nodeSubmitBtn">Save Node</button>
+        </div>
+      </form>
     </div>
   </div>
 
-  <!-- SFTP File Transfer Modal -->
+  <!-- SFTP Modal -->
   <div id="sftpModal" class="modal-backdrop" onclick="if(event.target===this)toggleModal('sftpModal',false)">
     <div class="modal">
       <div class="row" style="margin-bottom:12px">
-        <h2 id="sftpTitle">📁 SFTP File Transfer</h2>
-        <button onclick="toggleModal('sftpModal',false)">✕ Close</button>
+        <h2 id="sftpTitle" style="margin:0;color:var(--accent)">📁 SFTP Transfer</h2>
+        <button onclick="toggleModal('sftpModal',false)">✕</button>
       </div>
-      <h3>Upload File to Node</h3>
-      <form id="uploadForm" style="display:flex;flex-direction:column;gap:8px">
+      <form id="uploadForm" style="display:flex;flex-direction:column;gap:9px;margin-bottom:16px">
+        <label style="font-size:0.8rem;color:var(--muted)">Upload File to Remote Node</label>
         <input type="file" id="sftpFile" required>
-        <input id="sftpRemotePath" placeholder="Remote destination path (e.g. C:/Users/you/Desktop/script.py)" required>
+        <input id="sftpRemotePath" placeholder="Remote path (e.g. C:/Users/disco/Desktop/test.py)" required>
         <button type="submit" class="btn-primary">⬆ Upload via SFTP</button>
       </form>
-      <h3>Download File from Node</h3>
-      <div style="display:flex;gap:8px">
-        <input id="sftpDownloadPath" style="flex:1" placeholder="Remote file path to download">
+      <label style="font-size:0.8rem;color:var(--muted)">Download File from Remote Node</label>
+      <div style="display:flex;gap:8px;margin-top:6px">
+        <input id="sftpDownloadPath" style="flex:1" placeholder="Remote file path">
         <button class="btn-ai" onclick="downloadSftp()">⬇ Download</button>
       </div>
       <pre id="sftpOut" style="margin-top:12px">Ready.</pre>
     </div>
   </div>
 
-  <!-- Built-in Documentation Modal -->
-  <div id="docsModal" class="modal-backdrop" onclick="if(event.target===this)toggleModal('docsModal',false)">
-    <div class="modal">
-      <div class="row">
-        <h2>📘 JFLanCont Setup &amp; API Docs</h2>
-        <button onclick="toggleModal('docsModal',false)">✕ Close</button>
-      </div>
-      <p><strong>Live SSH + Wake-on-LAN:</strong> Broadcasts Layer-2 UDP magic packets to wake sleeping Wi-Fi PCs (WoWLAN) or cold-boot Ethernet PCs (S5), and opens real-time streaming or interactive PTY SSH sessions directly in your browser.</p>
-
-      <h3>1. Prepare a Windows Target PC (PowerShell Admin)</h3>
-      <div class="code-box">Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
-Start-Service sshd
-Set-Service -Name sshd -StartupType Automatic
-New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22
-[System.Environment]::SetEnvironmentVariable("OLLAMA_HOST", "0.0.0.0:11434", "Machine")
-New-NetFirewallRule -Name "Ollama-LAN-In" -DisplayName "Ollama LAN API (11434)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 11434</div>
-
-      <h3>2. Recommended "Start AI" Command</h3>
-      <div class="code-box">powershell -Command "Start-Process ollama -ArgumentList 'serve' -WindowStyle Hidden"</div>
-
-      <h3>3. REST API Endpoints (For Scripts &amp; AI Agents)</h3>
-      <div class="code-box">GET  http://127.0.0.1:{{ port }}/api/devices
-POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/wake
-POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/shutdown
-POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/exec  {"command": "nvidia-smi"}</div>
-    </div>
-  </div>
+  <div id="toast"></div>
 
 <script>
 let devicesCache = [];
+let settingsCache = { refresh_seconds: 15, default_ssh_port: 22, term_font_size: 14, custom_snippets: [] };
+let refreshTimer = null;
 const cmdHistory = {};
 const histIndex = {};
 const activeStreams = {};
+let currentSftpId = null;
 
 // Live Terminal State
 let term = null;
 let fitAddon = null;
 let currentSid = null;
 let termEventSource = null;
-let currentSftpId = null;
+
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  setTimeout(() => t.classList.remove('show'), 2600);
+}
 
 function toggleModal(id, open) {
   document.getElementById(id).classList.toggle('open', open);
 }
 
-// Handles carriage returns (\r) and strips ANSI codes for clean live progress bars in card <pre>
+function switchTab(name, btn) {
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('view-' + name).classList.add('active');
+  if (btn) btn.classList.add('active');
+  if (name === 'terminal' && fitAddon) setTimeout(() => handleTermResize(), 60);
+}
+
+function copyCode(btn) {
+  const text = btn.nextElementSibling.textContent;
+  navigator.clipboard.writeText(text);
+  toast('Copied to clipboard');
+}
+
 function applyTerminalText(current, chunk) {
   const clean = chunk.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
   let lines = current.split('\n');
   for (let i = 0; i < clean.length; i++) {
     const ch = clean[i];
     if (ch === '\r') {
-      if (clean[i + 1] === '\n') {
-        lines.push('');
-        i++;
-      } else {
-        lines[lines.length - 1] = '';
-      }
+      if (clean[i + 1] === '\n') { lines.push(''); i++; }
+      else { lines[lines.length - 1] = ''; }
     } else if (ch === '\n') {
       lines.push('');
     } else {
@@ -382,18 +553,47 @@ function applyTerminalText(current, chunk) {
   return lines.slice(-250).join('\n');
 }
 
-async function load() {
+async function init() {
+  await loadSettings();
+  await loadDevices();
+  resetRefreshTimer();
+}
+
+function resetRefreshTimer() {
+  if (refreshTimer) clearInterval(refreshTimer);
+  const secs = Math.max(5, parseInt(settingsCache.refresh_seconds || 15, 10));
+  refreshTimer = setInterval(loadDevices, secs * 1000);
+}
+
+async function loadSettings() {
+  const res = await fetch('/api/settings');
+  settingsCache = await res.json();
+  document.getElementById('setRefresh').value = settingsCache.refresh_seconds;
+  document.getElementById('setSshPort').value = settingsCache.default_ssh_port;
+  document.getElementById('setFontSize').value = settingsCache.term_font_size;
+  renderSnippetsSettings();
+  renderTermSnippets();
+}
+
+async function loadDevices() {
   const res = await fetch('/api/devices');
   devicesCache = await res.json();
+  renderDevices();
+  updateTermNodeSelect();
+}
+
+function renderDevices() {
+  const q = (document.getElementById('nodeSearch').value || '').toLowerCase();
+  const filtered = devicesCache.filter(d => d.name.toLowerCase().includes(q) || d.ip.includes(q));
   const onlineCount = devicesCache.filter(d => d.online).length;
+
   document.getElementById('statsBar').innerHTML = `
-    <div class="stat-pill"><strong>${devicesCache.length}</strong> Registered Nodes</div>
+    <div class="stat-pill"><strong>${devicesCache.length}</strong> Nodes</div>
     <div class="stat-pill"><strong style="color:#86efac">${onlineCount}</strong> Online</div>
     <div class="stat-pill"><strong style="color:#fca5a5">${devicesCache.length - onlineCount}</strong> Offline</div>
   `;
 
   const container = document.getElementById('devices');
-  // Preserve existing card outputs across auto-refresh
   const prevOut = {};
   const prevCmd = {};
   devicesCache.forEach(d => {
@@ -404,35 +604,15 @@ async function load() {
   });
 
   container.innerHTML = '';
-  for (const d of devicesCache) {
-    const instantChips = d.os === 'windows'
-      ? [
-          ['GPU', 'nvidia-smi'],
-          ['Ollama PS', 'ollama ps'],
-          ['Models', 'ollama list'],
-          ['Sleep PC', 'rundll32.exe powrprof.dll,SetSuspendState 0,1,0']
-        ]
-      : [
-          ['GPU', 'nvidia-smi'],
-          ['Ollama PS', 'ollama ps'],
-          ['Uptime', 'uptime'],
-          ['Reboot', 'sudo -n reboot']
-        ];
+  if (!filtered.length) {
+    container.innerHTML = `<div class="panel" style="grid-column:1/-1;text-align:center;color:var(--muted)">No nodes registered yet. Click <strong>+ Add Node</strong> in the top right to get started.</div>`;
+    return;
+  }
 
-    const fillChips = d.os === 'windows'
-      ? [
-          ['+ ollama pull …', 'ollama pull '],
-          ['+ ollama rm …', 'ollama rm '],
-          ['+ taskkill …', 'taskkill /F /IM '],
-          ['+ winget …', 'winget install -e --id '],
-          ['+ ping …', 'ping -n 4 ']
-        ]
-      : [
-          ['+ ollama pull …', 'ollama pull '],
-          ['+ docker logs …', 'docker logs -f --tail 50 '],
-          ['+ systemctl …', 'sudo systemctl restart '],
-          ['+ ping …', 'ping -c 4 ']
-        ];
+  for (const d of filtered) {
+    const snips = (settingsCache.custom_snippets || []).filter(s => s.os === 'all' || s.os === d.os);
+    const runSnips = snips.filter(s => s.mode === 'run');
+    const fillSnips = snips.filter(s => s.mode === 'fill');
 
     const card = document.createElement('div');
     card.className = 'card';
@@ -446,26 +626,20 @@ async function load() {
           <span class="dot"></span>${d.online ? `ONLINE • ${d.latency_ms}ms` : 'OFFLINE'}
         </span>
       </div>
-      <div class="meta">${d.ip} • ${d.mac} • ${d.os.toUpperCase()}</div>
+      <div class="meta">${d.ip}:${d.ssh_port || 22} • ${d.mac} • ${d.os.toUpperCase()}</div>
       <div class="row">
         <button class="btn-wake" onclick="action('${d.id}','wake')">⚡ Wake</button>
-        <button class="btn-term" onclick="openTerminal('${d.id}')">🖥 Live Terminal</button>
+        <button class="btn-term" onclick="launchTerminalFor('${d.id}')">🖥 Terminal</button>
         <button class="btn-off" onclick="action('${d.id}','shutdown')">⏻ Off</button>
         ${d.ai_cmd ? `<button class="btn-ai" onclick="streamCmd('${d.id}', ${JSON.stringify(d.ai_cmd)})">🤖 AI</button>` : ''}
-        <button onclick="openSftp('${d.id}')" title="SFTP File Transfer">📁</button>
-        <button onclick="editDevice('${d.id}')" title="Edit Node">✏️</button>
+        <button onclick="openSftp('${d.id}')" title="SFTP Files">📁</button>
+        <button onclick="openNodeModal('${d.id}')" title="Edit Node">✏️</button>
         <button onclick="delDevice('${d.id}')" title="Delete Node">🗑</button>
       </div>
-      <div class="chip-group-label">Instant Run</div>
-      <div class="chips">
-        ${instantChips.map(([label, cmd]) => `<button class="chip" onclick="streamCmd('${d.id}', ${JSON.stringify(cmd)})">${label}</button>`).join('')}
-      </div>
-      <div class="chip-group-label">Type-For-Me Snippets (click to fill &amp; finish)</div>
-      <div class="chips">
-        ${fillChips.map(([label, prefix]) => `<button class="chip chip-fill" onclick="fillCmd('${d.id}', ${JSON.stringify(prefix)})">${label}</button>`).join('')}
-      </div>
+      ${runSnips.length ? `<div class="chip-label">Instant Run</div><div class="chips">${runSnips.map(s => `<button class="chip" onclick="streamCmd('${d.id}', ${JSON.stringify(s.cmd)})">${s.label}</button>`).join('')}</div>` : ''}
+      ${fillSnips.length ? `<div class="chip-label">Type-For-Me Snippets</div><div class="chips">${fillSnips.map(s => `<button class="chip chip-fill" onclick="fillCmd('${d.id}', ${JSON.stringify(s.cmd)})">${s.label}</button>`).join('')}</div>` : ''}
       <div class="cmd-bar">
-        <input id="cmd-${d.id}" placeholder="Run command on ${d.name} (↑/↓ history)..." onkeydown="cmdKey(event, '${d.id}')">
+        <input id="cmd-${d.id}" placeholder="Run SSH command (↑/↓ history)..." onkeydown="cmdKey(event, '${d.id}')">
         <button onclick="streamCmd('${d.id}')">Run</button>
         <button id="stop-${d.id}" class="btn-off" style="display:none" onclick="stopStream('${d.id}')">⏹</button>
       </div>
@@ -486,9 +660,8 @@ function fillCmd(id, prefix) {
 function cmdKey(e, id) {
   const input = document.getElementById('cmd-' + id);
   cmdHistory[id] = cmdHistory[id] || [];
-  if (e.key === 'Enter') {
-    streamCmd(id);
-  } else if (e.key === 'ArrowUp') {
+  if (e.key === 'Enter') streamCmd(id);
+  else if (e.key === 'ArrowUp') {
     e.preventDefault();
     if (!cmdHistory[id].length) return;
     histIndex[id] = histIndex[id] === undefined ? cmdHistory[id].length - 1 : Math.max(0, histIndex[id] - 1);
@@ -533,16 +706,11 @@ async function streamCmd(id, preset) {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      const text = decoder.decode(value, { stream: true });
-      out.textContent = applyTerminalText(out.textContent, text);
+      out.textContent = applyTerminalText(out.textContent, decoder.decode(value, { stream: true }));
       out.scrollTop = out.scrollHeight;
     }
   } catch (err) {
-    if (err.name === 'AbortError') {
-      out.textContent += '\n[Stopped by user]';
-    } else {
-      out.textContent += '\n[Error: ' + err.message + ']';
-    }
+    out.textContent += err.name === 'AbortError' ? '\n[Stopped]' : `\n[Error: ${err.message}]`;
   } finally {
     delete activeStreams[id];
     stopBtn.style.display = 'none';
@@ -550,54 +718,7 @@ async function streamCmd(id, preset) {
 }
 
 function stopStream(id) {
-  if (activeStreams[id]) {
-    activeStreams[id].abort();
-    delete activeStreams[id];
-  }
-}
-
-// Add / Edit Node
-document.getElementById('addForm').onsubmit = async (e) => {
-  e.preventDefault();
-  const data = Object.fromEntries(new FormData(e.target).entries());
-  const editId = data.id;
-  delete data.id;
-  if (editId) {
-    await fetch(`/api/devices/${editId}`, { method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
-  } else {
-    await fetch('/api/devices', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
-  }
-  resetForm();
-  load();
-};
-
-function editDevice(id) {
-  const d = devicesCache.find(x => x.id === id);
-  if (!d) return;
-  const f = document.getElementById('addForm');
-  f.id.value = d.id;
-  f.name.value = d.name;
-  f.ip.value = d.ip;
-  f.mac.value = d.mac;
-  f.os.value = d.os;
-  f.ssh_user.value = d.ssh_user || '';
-  f.ssh_pass.value = '';
-  f.ssh_pass.required = false;
-  f.ai_cmd.value = d.ai_cmd || '';
-  document.getElementById('formTitle').textContent = `Editing Node: ${d.name}`;
-  document.getElementById('submitBtn').textContent = 'Save Changes';
-  document.getElementById('cancelEditBtn').style.display = 'inline-flex';
-  window.scrollTo({ top: 0, behavior: 'smooth' });
-}
-
-function resetForm() {
-  const f = document.getElementById('addForm');
-  f.reset();
-  f.id.value = '';
-  f.ssh_pass.required = true;
-  document.getElementById('formTitle').textContent = '+ Register Network Node';
-  document.getElementById('submitBtn').textContent = 'Add Node';
-  document.getElementById('cancelEditBtn').style.display = 'none';
+  if (activeStreams[id]) { activeStreams[id].abort(); delete activeStreams[id]; }
 }
 
 async function action(id, type) {
@@ -605,69 +726,112 @@ async function action(id, type) {
   out.textContent = `Executing ${type}...`;
   const res = await fetch(`/api/devices/${id}/${type}`, { method: 'POST' });
   const data = await res.json();
-  out.textContent = data.message || data.stdout || data.error || JSON.stringify(data, null, 2);
-  setTimeout(load, 2500);
+  out.textContent = data.message || data.stdout || data.error || 'Done.';
+  toast(data.ok ? `${type.toUpperCase()} sent` : `Error: ${data.error}`);
+  setTimeout(loadDevices, 2500);
 }
+
+async function wakeAll() {
+  for (const d of devicesCache) {
+    await fetch(`/api/devices/${d.id}/wake`, { method: 'POST' });
+  }
+  toast(`Magic packets sent to ${devicesCache.length} nodes`);
+  setTimeout(loadDevices, 3000);
+}
+
+// ==================== ADD / EDIT NODE MODAL ====================
+function openNodeModal(editId) {
+  const f = document.getElementById('nodeForm');
+  f.reset();
+  if (editId) {
+    const d = devicesCache.find(x => x.id === editId);
+    document.getElementById('nodeModalTitle').textContent = `Edit Node: ${d.name}`;
+    f.id.value = d.id;
+    f.name.value = d.name;
+    f.ip.value = d.ip;
+    f.mac.value = d.mac;
+    f.os.value = d.os;
+    f.ssh_user.value = d.ssh_user || '';
+    f.ssh_port.value = d.ssh_port || 22;
+    f.ai_cmd.value = d.ai_cmd || '';
+    f.ssh_pass.required = false;
+  } else {
+    document.getElementById('nodeModalTitle').textContent = '+ Register Network Node';
+    f.id.value = '';
+    f.ssh_port.value = settingsCache.default_ssh_port || 22;
+    f.ssh_pass.required = true;
+  }
+  toggleModal('nodeModal', true);
+}
+
+document.getElementById('nodeForm').onsubmit = async (e) => {
+  e.preventDefault();
+  const data = Object.fromEntries(new FormData(e.target).entries());
+  const id = data.id;
+  delete data.id;
+  const res = await fetch(id ? `/api/devices/${id}` : '/api/devices', {
+    method: id ? 'PUT' : 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(data)
+  });
+  const out = await res.json();
+  if (out.ok) {
+    toggleModal('nodeModal', false);
+    toast(id ? 'Node updated' : 'Node registered');
+    loadDevices();
+  }
+};
 
 async function delDevice(id) {
   if (!confirm('Remove this node?')) return;
   await fetch('/api/devices/' + id, { method: 'DELETE' });
-  load();
+  toast('Node removed');
+  loadDevices();
 }
 
 // ==================== LIVE INTERACTIVE PTY TERMINAL ====================
-async function openTerminal(devId) {
-  const dev = devicesCache.find(d => d.id === devId);
-  if (!dev) return;
+function updateTermNodeSelect() {
+  const sel = document.getElementById('termNodeSelect');
+  const prev = sel.value;
+  sel.innerHTML = devicesCache.map(d => `<option value="${d.id}">${d.name} (${d.ip}) ${d.online ? '●' : '○'}</option>`).join('');
+  if (prev && devicesCache.some(d => d.id === prev)) sel.value = prev;
+}
 
-  toggleModal('termModal', true);
-  document.getElementById('termTitle').textContent = `🖥 ${dev.name} (${dev.ip})`;
-  setTermBadge('CONNECTING', false);
-
-  // Build terminal toolbar snippets (partial type-for-me + instant)
-  const snippets = dev.os === 'windows'
-    ? [
-        ['+ ollama pull …', 'ollama pull ', false],
-        ['+ ollama run …', 'ollama run ', false],
-        ['+ ollama rm …', 'ollama rm ', false],
-        ['+ powershell', 'powershell\r', true],
-        ['nvidia-smi', 'nvidia-smi\r', true],
-        ['ollama ps', 'ollama ps\r', true],
-        ['ollama list', 'ollama list\r', true]
-      ]
-    : [
-        ['+ ollama pull …', 'ollama pull ', false],
-        ['+ docker logs -f …', 'docker logs -f ', false],
-        ['htop', 'htop\r', true],
-        ['nvidia-smi', 'nvidia-smi\r', true],
-        ['df -h', 'df -h\r', true]
-      ];
-
+function renderTermSnippets() {
+  const snips = settingsCache.custom_snippets || [];
   document.getElementById('termSnippets').innerHTML =
     '<span style="font-size:0.72rem;color:#64748b;margin-right:4px">QUICK TYPE:</span>' +
-    snippets.map(([label, cmd, instant]) =>
-      `<button class="chip ${instant ? '' : 'chip-fill'}" onclick="sendTermRaw(${JSON.stringify(cmd)})">${label}</button>`
-    ).join('');
+    snips.map(s => {
+      const payload = s.mode === 'run' ? s.cmd + '\r' : s.cmd;
+      return `<button class="chip ${s.mode === 'fill' ? 'chip-fill' : ''}" onclick="sendTermRaw(${JSON.stringify(payload)})">${s.label}</button>`;
+    }).join('');
+}
+
+function launchTerminalFor(devId) {
+  document.getElementById('termNodeSelect').value = devId;
+  switchTab('terminal', document.querySelectorAll('.tab-btn')[1]);
+  connectSelectedTerminal();
+}
+
+async function connectSelectedTerminal() {
+  const devId = document.getElementById('termNodeSelect').value;
+  if (!devId) return toast('No node selected');
+  await disconnectTerminal();
 
   const container = document.getElementById('xtermContainer');
   container.innerHTML = '';
-
   term = new Terminal({
     cursorBlink: true,
-    fontSize: 13.5,
+    fontSize: parseInt(settingsCache.term_font_size || 14, 10),
     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-    theme: {
-      background: '#050810',
-      foreground: '#e2e8f0',
-      cursor: '#38bdf8',
-      selectionBackground: 'rgba(56, 189, 248, 0.3)'
-    }
+    theme: { background: '#050810', foreground: '#e2e8f0', cursor: '#38bdf8' }
   });
   fitAddon = new FitAddon.FitAddon();
   term.loadAddon(fitAddon);
   term.open(container);
   fitAddon.fit();
   term.focus();
+  setTermBadge('CONNECTING', false);
 
   const res = await fetch(`/api/devices/${devId}/term/start`, {
     method: 'POST',
@@ -683,21 +847,16 @@ async function openTerminal(devId) {
 
   currentSid = data.sid;
   setTermBadge('LIVE PTY', true);
-
   termEventSource = new EventSource(`/api/term/${currentSid}/stream`);
   termEventSource.onmessage = (e) => {
     const payload = JSON.parse(e.data);
     if (payload.data) term.write(payload.data);
     if (payload.closed) {
-      term.writeln('\r\n\x1b[33m[SSH Session Closed]\x1b[0m');
+      term.writeln('\r\n\x1b[33m[Session Closed]\x1b[0m');
       setTermBadge('CLOSED', false);
       termEventSource.close();
     }
   };
-  termEventSource.onerror = () => {
-    setTermBadge('DISCONNECTED', false);
-  };
-
   term.onData((input) => sendTermRaw(input));
   window.addEventListener('resize', handleTermResize);
 }
@@ -718,6 +877,13 @@ async function sendTermRaw(str) {
   });
 }
 
+function adjustFont(delta) {
+  if (!term) return;
+  const next = Math.min(24, Math.max(10, term.options.fontSize + delta));
+  term.options.fontSize = next;
+  handleTermResize();
+}
+
 async function handleTermResize() {
   if (!fitAddon || !term || !currentSid) return;
   fitAddon.fit();
@@ -728,46 +894,101 @@ async function handleTermResize() {
   });
 }
 
-async function closeTerminal() {
+async function disconnectTerminal() {
   window.removeEventListener('resize', handleTermResize);
   if (termEventSource) { termEventSource.close(); termEventSource = null; }
   if (currentSid) {
     await fetch(`/api/term/${currentSid}/close`, { method: 'POST' });
     currentSid = null;
   }
-  if (term) { term.dispose(); term = null; }
-  toggleModal('termModal', false);
+  setTermBadge('IDLE', false);
 }
 
-// ==================== SFTP TRANSFER ====================
+// ==================== SETTINGS & SNIPPETS ====================
+async function saveGeneralSettings() {
+  settingsCache.refresh_seconds = parseInt(document.getElementById('setRefresh').value, 10) || 15;
+  settingsCache.default_ssh_port = parseInt(document.getElementById('setSshPort').value, 10) || 22;
+  settingsCache.term_font_size = parseInt(document.getElementById('setFontSize').value, 10) || 14;
+  await fetch('/api/settings', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(settingsCache) });
+  resetRefreshTimer();
+  toast('Settings saved');
+}
+
+function renderSnippetsSettings() {
+  const el = document.getElementById('snippetsList');
+  el.innerHTML = (settingsCache.custom_snippets || []).map(s => `
+    <div class="snip-row">
+      <div><strong>${s.label}</strong> <code style="color:#7dd3fc;margin-left:8px">${s.cmd}</code> <span class="meta">(${s.mode} • ${s.os})</span></div>
+      <button class="btn-off" style="padding:4px 8px;font-size:0.74rem" onclick="removeSnippet('${s.id}')">Remove</button>
+    </div>
+  `).join('');
+}
+
+async function addSnippet() {
+  const label = document.getElementById('snipLabel').value.trim();
+  const cmd = document.getElementById('snipCmd').value;
+  if (!label || !cmd) return toast('Enter a label and command');
+  settingsCache.custom_snippets.push({
+    id: 'snip_' + Date.now(),
+    label,
+    cmd,
+    mode: document.getElementById('snipMode').value,
+    os: document.getElementById('snipOs').value
+  });
+  await fetch('/api/settings', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(settingsCache) });
+  document.getElementById('snipLabel').value = '';
+  document.getElementById('snipCmd').value = '';
+  renderSnippetsSettings();
+  renderTermSnippets();
+  renderDevices();
+  toast('Snippet added');
+}
+
+async function removeSnippet(id) {
+  settingsCache.custom_snippets = settingsCache.custom_snippets.filter(s => s.id !== id);
+  await fetch('/api/settings', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(settingsCache) });
+  renderSnippetsSettings();
+  renderTermSnippets();
+  renderDevices();
+  toast('Snippet removed');
+}
+
+async function importBackup() {
+  const file = document.getElementById('importFile').files[0];
+  if (!file) return toast('Select a JSON file first');
+  const text = await file.text();
+  const res = await fetch('/api/backup/import', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: text });
+  const data = await res.json();
+  toast(data.ok ? `Imported ${data.count} nodes` : `Import failed: ${data.error}`);
+  loadDevices();
+}
+
+// ==================== SFTP ====================
 function openSftp(devId) {
   const dev = devicesCache.find(d => d.id === devId);
   currentSftpId = devId;
-  document.getElementById('sftpTitle').textContent = `📁 SFTP Transfer • ${dev.name}`;
+  document.getElementById('sftpTitle').textContent = `📁 SFTP • ${dev.name}`;
   document.getElementById('sftpOut').textContent = 'Ready.';
   toggleModal('sftpModal', true);
 }
 
 document.getElementById('uploadForm').onsubmit = async (e) => {
   e.preventDefault();
-  const out = document.getElementById('sftpOut');
   const fd = new FormData();
   fd.append('file', document.getElementById('sftpFile').files[0]);
   fd.append('remote_path', document.getElementById('sftpRemotePath').value);
-  out.textContent = 'Uploading...';
+  document.getElementById('sftpOut').textContent = 'Uploading...';
   const res = await fetch(`/api/devices/${currentSftpId}/sftp/upload`, { method: 'POST', body: fd });
   const data = await res.json();
-  out.textContent = data.ok ? `Uploaded to ${data.path}` : `Error: ${data.error}`;
+  document.getElementById('sftpOut').textContent = data.ok ? `Uploaded to ${data.path}` : `Error: ${data.error}`;
 };
 
 function downloadSftp() {
   const p = document.getElementById('sftpDownloadPath').value.trim();
-  if (!p) return;
-  window.open(`/api/devices/${currentSftpId}/sftp/download?path=${encodeURIComponent(p)}`, '_blank');
+  if (p) window.open(`/api/devices/${currentSftpId}/sftp/download?path=${encodeURIComponent(p)}`, '_blank');
 }
 
-load();
-setInterval(load, 20000);
+init();
 </script>
 </body>
 </html>"""
@@ -778,12 +999,39 @@ def index():
     return render_template_string(HTML, port=PORT)
 
 
+@app.route("/api/settings", methods=["GET", "POST"])
+def api_settings():
+    if request.method == "POST":
+        save_settings(request.get_json() or {})
+        return jsonify({"ok": True})
+    return jsonify(load_settings())
+
+
+@app.route("/api/backup/export")
+def export_backup():
+    buf = io.BytesIO(json.dumps(load_devices(), indent=2).encode("utf-8"))
+    return send_file(buf, as_attachment=True, download_name="jflancont_devices_backup.json", mimetype="application/json")
+
+
+@app.route("/api/backup/import", methods=["POST"])
+def import_backup():
+    try:
+        data = request.get_json()
+        if not isinstance(data, list):
+            return jsonify({"ok": False, "error": "Expected a JSON list of devices"}), 400
+        save_devices(data)
+        return jsonify({"ok": True, "count": len(data)})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+
+
 @app.route("/api/devices", methods=["GET"])
 def get_devices():
     devices = load_devices()
     safe_list = []
     for d in devices:
-        online, latency_ms = probe_node(d["ip"], int(d.get("ssh_port", 22)))
+        port = int(d.get("ssh_port", 22))
+        online, latency_ms = probe_node(d["ip"], port)
         safe_list.append({
             "id": d["id"],
             "name": d["name"],
@@ -791,6 +1039,7 @@ def get_devices():
             "mac": d["mac"],
             "os": d.get("os", "windows"),
             "ssh_user": d.get("ssh_user", ""),
+            "ssh_port": port,
             "ai_cmd": d.get("ai_cmd", ""),
             "online": online,
             "latency_ms": latency_ms,
@@ -803,6 +1052,7 @@ def add_device():
     data = request.get_json()
     devices = load_devices()
     data["id"] = str(uuid.uuid4())[:8]
+    data["ssh_port"] = int(data.get("ssh_port") or 22)
     devices.append(data)
     save_devices(devices)
     return jsonify({"ok": True, "id": data["id"]})
@@ -817,6 +1067,8 @@ def update_device(dev_id):
             for k in ("name", "ip", "mac", "os", "ssh_user", "ai_cmd"):
                 if k in data:
                     d[k] = data[k]
+            if data.get("ssh_port"):
+                d["ssh_port"] = int(data["ssh_port"])
             if data.get("ssh_pass"):
                 d["ssh_pass"] = data["ssh_pass"]
             save_devices(devices)
@@ -826,8 +1078,7 @@ def update_device(dev_id):
 
 @app.route("/api/devices/<dev_id>", methods=["DELETE"])
 def delete_device(dev_id):
-    devices = [d for d in load_devices() if d["id"] != dev_id]
-    save_devices(devices)
+    save_devices([d for d in load_devices() if d["id"] != dev_id])
     return jsonify({"ok": True})
 
 
@@ -854,8 +1105,7 @@ def exec_device(dev_id):
     device = next((d for d in load_devices() if d["id"] == dev_id), None)
     if not device:
         return jsonify({"ok": False, "error": "Device not found"}), 404
-    cmd = request.get_json().get("command", "")
-    return jsonify(run_ssh(device, cmd))
+    return jsonify(run_ssh(device, (request.get_json() or {}).get("command", "")))
 
 
 @app.route("/api/devices/<dev_id>/exec_stream", methods=["POST"])
@@ -863,14 +1113,13 @@ def exec_stream(dev_id):
     device = next((d for d in load_devices() if d["id"] == dev_id), None)
     if not device:
         return jsonify({"ok": False, "error": "Device not found"}), 404
-    cmd = request.get_json().get("command", "")
+    cmd = (request.get_json() or {}).get("command", "")
 
     def generate():
         client = None
         try:
             client = get_ssh_client(device, timeout=8)
-            transport = client.get_transport()
-            chan = transport.open_session()
+            chan = client.get_transport().open_session()
             chan.get_pty(term="xterm", width=120, height=30)
             chan.exec_command(cmd)
             chan.settimeout(0.2)
@@ -895,19 +1144,19 @@ def exec_stream(dev_id):
     return Response(generate(), mimetype="text/plain")
 
 
-# ==================== INTERACTIVE PTY TERMINAL ENDPOINTS ====================
 @app.route("/api/devices/<dev_id>/term/start", methods=["POST"])
 def term_start(dev_id):
     device = next((d for d in load_devices() if d["id"] == dev_id), None)
     if not device:
         return jsonify({"ok": False, "error": "Device not found"}), 404
     body = request.get_json() or {}
-    cols = int(body.get("cols", 100))
-    rows = int(body.get("rows", 30))
-
     try:
         client = get_ssh_client(device, timeout=8)
-        channel = client.invoke_shell(term="xterm-256color", width=cols, height=rows)
+        channel = client.invoke_shell(
+            term="xterm-256color",
+            width=int(body.get("cols", 100)),
+            height=int(body.get("rows", 30)),
+        )
         channel.settimeout(0.1)
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
@@ -971,9 +1220,8 @@ def term_input(sid):
         sess = TERM_SESSIONS.get(sid)
     if not sess or not sess["alive"]:
         return jsonify({"ok": False, "error": "Session closed"}), 404
-    data = (request.get_json() or {}).get("data", "")
     try:
-        sess["channel"].send(data)
+        sess["channel"].send((request.get_json() or {}).get("data", ""))
         return jsonify({"ok": True})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
@@ -999,7 +1247,6 @@ def term_close(sid):
     return jsonify({"ok": True})
 
 
-# ==================== SFTP ENDPOINTS ====================
 @app.route("/api/devices/<dev_id>/sftp/upload", methods=["POST"])
 def sftp_upload(dev_id):
     device = next((d for d in load_devices() if d["id"] == dev_id), None)
