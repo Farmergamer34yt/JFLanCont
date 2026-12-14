@@ -127,7 +127,7 @@ HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>JFLanCont v2 • LAN Node &amp; Live SSH Controller</title>
+<title>JFLanCont • LAN Node &amp; Live SSH Controller</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css">
 <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
@@ -314,7 +314,7 @@ HTML = r"""<!DOCTYPE html>
       <button class="tab-btn" onclick="switchTab('settings', this)">Settings</button>
     </div>
     <div class="nav-actions">
-      <button onclick="loadDevices()">↻ Refresh</button>
+      <button onclick="loadDevices(true)">↻ Refresh</button>
       <button class="btn-primary" onclick="openNodeModal()">+ Add Node</button>
     </div>
   </header>
@@ -342,7 +342,8 @@ HTML = r"""<!DOCTYPE html>
             <button class="btn-off" onclick="disconnectTerminal()">Disconnect</button>
             <span id="termStatus" class="badge off"><span class="dot"></span>IDLE</span>
           </div>
-          <div style="display:flex;gap:6px;align-items:center">
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <button class="btn-ai" onclick="pasteToTerminal()" title="Paste from clipboard (Ctrl+V / Right-Click)">📋 Paste</button>
             <button class="chip" onclick="sendTermRaw('\x03')">Ctrl+C</button>
             <button class="chip" onclick="sendTermRaw('\x0c')">Clear</button>
             <button class="chip" onclick="adjustFont(-1)">A-</button>
@@ -350,7 +351,7 @@ HTML = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="term-toolbar" id="termSnippets"></div>
-        <div id="xtermContainer"></div>
+        <div id="xtermContainer" title="Tip: Ctrl+V, Right-Click, or 📋 Paste to paste commands"></div>
       </div>
     </section>
 
@@ -370,11 +371,12 @@ New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (
 [System.Environment]::SetEnvironmentVariable("OLLAMA_KV_CACHE_TYPE", "q8_0", "Machine")
 New-NetFirewallRule -Name "Ollama-LAN-In" -DisplayName "Ollama LAN API (11434)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 11434</div>
         </div>
-        <h3>Wake-on-LAN Checklist</h3>
+        <h3>Wake-on-LAN &amp; Terminal Copy/Paste Tips</h3>
         <ul>
           <li><strong>BIOS:</strong> Enable <em>Wake on LAN / Power on by PCI-E</em> and disable <em>ErP Ready</em>.</li>
           <li><strong>Device Manager:</strong> Open your Ethernet or Wi-Fi adapter properties → <em>Power Management</em> → check <strong>Allow this device to wake the computer</strong> and <strong>Only allow a magic packet</strong>.</li>
           <li><strong>Recommended Start AI Command:</strong> <code>powershell -Command "Start-Process ollama -ArgumentList 'serve' -WindowStyle Hidden"</code></li>
+          <li><strong>Terminal Copy &amp; Paste:</strong> Highlighting text inside the terminal copies it automatically. Press <code>Ctrl+V</code>, right-click inside the terminal, or click <strong>📋 Paste</strong> to paste copied commands.</li>
         </ul>
       </div>
 
@@ -494,6 +496,22 @@ POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/exec   {"command": 
     </div>
   </div>
 
+  <!-- Manual Paste Fallback Modal (when HTTP blocks navigator.clipboard.readText) -->
+  <div id="pasteModal" class="modal-backdrop" onclick="if(event.target===this)toggleModal('pasteModal',false)">
+    <div class="modal">
+      <div class="row" style="margin-bottom:10px">
+        <h2 style="margin:0;color:var(--accent)">📋 Paste Command Into Terminal</h2>
+        <button onclick="toggleModal('pasteModal',false)">✕</button>
+      </div>
+      <p style="margin-top:0;font-size:0.84rem;color:var(--muted)">Press <code>Ctrl+V</code> inside the box below, then click <strong>Send to Terminal</strong>:</p>
+      <textarea id="manualPasteBox" rows="4" style="width:100%;font-family:ui-monospace,monospace" placeholder="Paste your command here..."></textarea>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+        <button onclick="toggleModal('pasteModal',false)">Cancel</button>
+        <button class="btn-primary" onclick="submitManualPaste()">Send to Terminal</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast"></div>
 
 <script>
@@ -510,6 +528,7 @@ let term = null;
 let fitAddon = null;
 let currentSid = null;
 let termEventSource = null;
+let inputQueue = Promise.resolve();
 
 function toast(msg) {
   const t = document.getElementById('toast');
@@ -555,14 +574,14 @@ function applyTerminalText(current, chunk) {
 
 async function init() {
   await loadSettings();
-  await loadDevices();
+  await loadDevices(true);
   resetRefreshTimer();
 }
 
 function resetRefreshTimer() {
   if (refreshTimer) clearInterval(refreshTimer);
   const secs = Math.max(5, parseInt(settingsCache.refresh_seconds || 15, 10));
-  refreshTimer = setInterval(loadDevices, secs * 1000);
+  refreshTimer = setInterval(() => loadDevices(false), secs * 1000);
 }
 
 async function loadSettings() {
@@ -575,11 +594,17 @@ async function loadSettings() {
   renderTermSnippets();
 }
 
-async function loadDevices() {
+async function loadDevices(forceRender = false) {
   const res = await fetch('/api/devices');
   devicesCache = await res.json();
-  renderDevices();
   updateTermNodeSelect();
+
+  const devicesEl = document.getElementById('devices');
+  const isTypingInCard = document.activeElement && devicesEl.contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
+  const isStreaming = Object.keys(activeStreams).length > 0;
+  if (forceRender || (!isTypingInCard && !isStreaming)) {
+    renderDevices();
+  }
 }
 
 function renderDevices() {
@@ -631,13 +656,13 @@ function renderDevices() {
         <button class="btn-wake" onclick="action('${d.id}','wake')">⚡ Wake</button>
         <button class="btn-term" onclick="launchTerminalFor('${d.id}')">🖥 Terminal</button>
         <button class="btn-off" onclick="action('${d.id}','shutdown')">⏻ Off</button>
-        ${d.ai_cmd ? `<button class="btn-ai" onclick="streamCmd('${d.id}', ${JSON.stringify(d.ai_cmd)})">🤖 AI</button>` : ''}
+        ${d.ai_cmd ? `<button class="btn-ai" onclick="runAiCmd('${d.id}')">🤖 AI</button>` : ''}
         <button onclick="openSftp('${d.id}')" title="SFTP Files">📁</button>
         <button onclick="openNodeModal('${d.id}')" title="Edit Node">✏️</button>
         <button onclick="delDevice('${d.id}')" title="Delete Node">🗑</button>
       </div>
-      ${runSnips.length ? `<div class="chip-label">Instant Run</div><div class="chips">${runSnips.map(s => `<button class="chip" onclick="streamCmd('${d.id}', ${JSON.stringify(s.cmd)})">${s.label}</button>`).join('')}</div>` : ''}
-      ${fillSnips.length ? `<div class="chip-label">Type-For-Me Snippets</div><div class="chips">${fillSnips.map(s => `<button class="chip chip-fill" onclick="fillCmd('${d.id}', ${JSON.stringify(s.cmd)})">${s.label}</button>`).join('')}</div>` : ''}
+      ${runSnips.length ? `<div class="chip-label">Instant Run</div><div class="chips">${runSnips.map(s => `<button class="chip" onclick="triggerNodeSnippet('${d.id}', '${s.id}')">${s.label}</button>`).join('')}</div>` : ''}
+      ${fillSnips.length ? `<div class="chip-label">Type-For-Me Snippets</div><div class="chips">${fillSnips.map(s => `<button class="chip chip-fill" onclick="triggerNodeSnippet('${d.id}', '${s.id}')">${s.label}</button>`).join('')}</div>` : ''}
       <div class="cmd-bar">
         <input id="cmd-${d.id}" placeholder="Run SSH command (↑/↓ history)..." onkeydown="cmdKey(event, '${d.id}')">
         <button onclick="streamCmd('${d.id}')">Run</button>
@@ -648,6 +673,18 @@ function renderDevices() {
     container.appendChild(card);
     if (prevCmd[d.id]) document.getElementById('cmd-' + d.id).value = prevCmd[d.id];
   }
+}
+
+function runAiCmd(devId) {
+  const d = devicesCache.find(x => x.id === devId);
+  if (d && d.ai_cmd) streamCmd(devId, d.ai_cmd);
+}
+
+function triggerNodeSnippet(devId, snipId) {
+  const s = (settingsCache.custom_snippets || []).find(x => x.id === snipId);
+  if (!s) return;
+  if (s.mode === 'run') streamCmd(devId, s.cmd);
+  else fillCmd(devId, s.cmd);
 }
 
 function fillCmd(id, prefix) {
@@ -728,7 +765,7 @@ async function action(id, type) {
   const data = await res.json();
   out.textContent = data.message || data.stdout || data.error || 'Done.';
   toast(data.ok ? `${type.toUpperCase()} sent` : `Error: ${data.error}`);
-  setTimeout(loadDevices, 2500);
+  setTimeout(() => loadDevices(true), 2500);
 }
 
 async function wakeAll() {
@@ -736,7 +773,7 @@ async function wakeAll() {
     await fetch(`/api/devices/${d.id}/wake`, { method: 'POST' });
   }
   toast(`Magic packets sent to ${devicesCache.length} nodes`);
-  setTimeout(loadDevices, 3000);
+  setTimeout(() => loadDevices(true), 3000);
 }
 
 // ==================== ADD / EDIT NODE MODAL ====================
@@ -778,7 +815,7 @@ document.getElementById('nodeForm').onsubmit = async (e) => {
   if (out.ok) {
     toggleModal('nodeModal', false);
     toast(id ? 'Node updated' : 'Node registered');
-    loadDevices();
+    loadDevices(true);
   }
 };
 
@@ -786,7 +823,7 @@ async function delDevice(id) {
   if (!confirm('Remove this node?')) return;
   await fetch('/api/devices/' + id, { method: 'DELETE' });
   toast('Node removed');
-  loadDevices();
+  loadDevices(true);
 }
 
 // ==================== LIVE INTERACTIVE PTY TERMINAL ====================
@@ -801,10 +838,16 @@ function renderTermSnippets() {
   const snips = settingsCache.custom_snippets || [];
   document.getElementById('termSnippets').innerHTML =
     '<span style="font-size:0.72rem;color:#64748b;margin-right:4px">QUICK TYPE:</span>' +
-    snips.map(s => {
-      const payload = s.mode === 'run' ? s.cmd + '\r' : s.cmd;
-      return `<button class="chip ${s.mode === 'fill' ? 'chip-fill' : ''}" onclick="sendTermRaw(${JSON.stringify(payload)})">${s.label}</button>`;
-    }).join('');
+    snips.map((s, idx) =>
+      `<button class="chip ${s.mode === 'fill' ? 'chip-fill' : ''}" onclick="triggerTermSnippet(${idx})">${s.label}</button>`
+    ).join('');
+}
+
+function triggerTermSnippet(idx) {
+  const s = (settingsCache.custom_snippets || [])[idx];
+  if (!s) return;
+  const payload = s.mode === 'run' ? s.cmd + '\r' : s.cmd;
+  sendTermRaw(payload);
 }
 
 function launchTerminalFor(devId) {
@@ -822,6 +865,7 @@ async function connectSelectedTerminal() {
   container.innerHTML = '';
   term = new Terminal({
     cursorBlink: true,
+    rightClickSelectsWord: false,
     fontSize: parseInt(settingsCache.term_font_size || 14, 10),
     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
     theme: { background: '#050810', foreground: '#e2e8f0', cursor: '#38bdf8' }
@@ -832,6 +876,35 @@ async function connectSelectedTerminal() {
   fitAddon.fit();
   term.focus();
   setTermBadge('CONNECTING', false);
+
+  // Copy on selection
+  term.onSelectionChange(() => {
+    const sel = term.getSelection();
+    if (sel && navigator.clipboard) {
+      navigator.clipboard.writeText(sel).catch(() => {});
+    }
+  });
+
+  // Let browser native Ctrl+V / Cmd+V paste directly into xterm (works over HTTP without double-paste)
+  term.attachCustomKeyEventHandler((ev) => {
+    if (ev.type === 'keydown' && (ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') {
+      return false;
+    }
+    if (ev.type === 'keydown' && (ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'c' && term.hasSelection()) {
+      ev.preventDefault();
+      navigator.clipboard.writeText(term.getSelection()).catch(() => {});
+      term.clearSelection();
+      toast('Copied selection');
+      return false;
+    }
+    return true;
+  });
+
+  // Right-click inside terminal pastes clipboard
+  container.oncontextmenu = (e) => {
+    e.preventDefault();
+    pasteToTerminal();
+  };
 
   const res = await fetch(`/api/devices/${devId}/term/start`, {
     method: 'POST',
@@ -857,8 +930,32 @@ async function connectSelectedTerminal() {
       termEventSource.close();
     }
   };
-  term.onData((input) => sendTermRaw(input));
+  term.onData((input) => sendTermRaw(input.replace(/\r?\n/g, '\r')));
   window.addEventListener('resize', handleTermResize);
+}
+
+async function pasteToTerminal() {
+  if (!currentSid) return toast('Connect to an SSH session first');
+  if (navigator.clipboard && navigator.clipboard.readText) {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        sendTermRaw(text.replace(/\r?\n/g, '\r'));
+        return;
+      }
+    } catch (err) {
+      // Browser blocked clipboard read over HTTP -> open manual paste dialog
+    }
+  }
+  document.getElementById('manualPasteBox').value = '';
+  toggleModal('pasteModal', true);
+  setTimeout(() => document.getElementById('manualPasteBox').focus(), 50);
+}
+
+function submitManualPaste() {
+  const text = document.getElementById('manualPasteBox').value;
+  toggleModal('pasteModal', false);
+  if (text) sendTermRaw(text.replace(/\r?\n/g, '\r'));
 }
 
 function setTermBadge(label, ok) {
@@ -867,14 +964,17 @@ function setTermBadge(label, ok) {
   b.innerHTML = `<span class="dot"></span>${label}`;
 }
 
-async function sendTermRaw(str) {
+function sendTermRaw(str) {
   if (!currentSid) return;
   if (term) term.focus();
-  await fetch(`/api/term/${currentSid}/input`, {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ data: str })
-  });
+  const sid = currentSid;
+  inputQueue = inputQueue.then(() =>
+    fetch(`/api/term/${sid}/input`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ data: str })
+    })
+  ).catch(() => {});
 }
 
 function adjustFont(delta) {
@@ -960,7 +1060,7 @@ async function importBackup() {
   const res = await fetch('/api/backup/import', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: text });
   const data = await res.json();
   toast(data.ok ? `Imported ${data.count} nodes` : `Import failed: ${data.error}`);
-  loadDevices();
+  loadDevices(true);
 }
 
 // ==================== SFTP ====================
