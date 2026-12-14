@@ -24,7 +24,7 @@ def save_devices(devices):
         json.dump(devices, f, indent=2)
 
 
-def is_online(ip, port=22, timeout=1.0):
+def is_online(ip, port=22, timeout=0.8):
     try:
         with socket.create_connection((ip, port), timeout=timeout):
             return True
@@ -58,72 +58,241 @@ HTML = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>JFLanCont - LAN Node Controller</title>
+<title>JFLanCont • LAN Node Controller</title>
 <style>
-  body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
-  h1 { margin-top: 0; font-size: 1.5rem; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; margin-top: 20px; }
-  .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; }
-  .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .badge { padding: 3px 10px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
-  .on { background: #14532d; color: #86efac; }
-  .off { background: #7f1d1d; color: #fca5a5; }
-  input, select, button { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; border-radius: 6px; padding: 8px; font-size: 0.9rem; }
-  button { cursor: pointer; font-weight: 600; }
-  button:hover { background: #334155; }
-  .btn-wake { background: #15803d; border-color: #16a34a; }
-  .btn-off { background: #b91c1c; border-color: #dc2626; }
-  .btn-ai { background: #2563eb; border-color: #3b82f6; }
-  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; background: #1e293b; padding: 16px; border-radius: 10px; border: 1px solid #334155; }
-  pre { background: #020617; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 0.8rem; max-height: 180px; white-space: pre-wrap; }
-  .cmd-bar { display: flex; gap: 6px; margin-top: 10px; }
-  .cmd-bar input { flex: 1; }
+  :root {
+    --bg: #090d16;
+    --surface: #111827;
+    --surface-2: #1e293b;
+    --border: #283548;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-2: #2563eb;
+    --green: #22c55e;
+    --red: #ef4444;
+    --amber: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    background: radial-gradient(circle at top right, #132238 0%, var(--bg) 48%);
+    color: var(--text);
+    margin: 0;
+    min-height: 100vh;
+  }
+  header {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    padding: 18px 28px; border-bottom: 1px solid var(--border);
+    background: rgba(17, 24, 39, 0.85); backdrop-filter: blur(10px);
+    position: sticky; top: 0; z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    width: 38px; height: 38px; border-radius: 10px;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    display: grid; place-items: center; font-weight: 800; color: #fff; font-size: 1.1rem;
+    box-shadow: 0 4px 16px rgba(56, 189, 248, 0.3);
+  }
+  .brand h1 { margin: 0; font-size: 1.2rem; letter-spacing: -0.02em; }
+  .brand span { font-size: 0.8rem; color: var(--muted); }
+  .nav-actions { display: flex; gap: 10px; align-items: center; }
+  main { max-width: 1280px; margin: 0 auto; padding: 24px; }
+  .stats { display: flex; gap: 14px; margin-bottom: 20px; flex-wrap: wrap; }
+  .stat-pill {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 16px; font-size: 0.85rem; color: var(--muted);
+  }
+  .stat-pill strong { color: var(--text); font-size: 1rem; margin-right: 4px; }
+  .panel {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    padding: 18px; margin-bottom: 22px; box-shadow: 0 10px 30px rgba(0,0,0,0.25);
+  }
+  .panel-title { font-size: 0.92rem; font-weight: 600; color: var(--accent); margin: 0 0 12px; text-transform: uppercase; letter-spacing: 0.05em; }
+  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 10px; }
+  input, select, button {
+    background: #0b1120; color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 9px 12px; font-size: 0.88rem; transition: 0.15s ease;
+  }
+  input:focus, select:focus { outline: none; border-color: var(--accent); }
+  button { cursor: pointer; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+  button:hover { border-color: #475569; background: var(--surface-2); }
+  .btn-primary { background: linear-gradient(135deg, #0284c7, #2563eb); border: none; color: #fff; }
+  .btn-primary:hover { filter: brightness(1.1); }
+  .btn-wake { background: rgba(34, 197, 94, 0.15); border-color: rgba(34, 197, 94, 0.4); color: #86efac; }
+  .btn-wake:hover { background: rgba(34, 197, 94, 0.25); }
+  .btn-off { background: rgba(239, 68, 68, 0.15); border-color: rgba(239, 68, 68, 0.4); color: #fca5a5; }
+  .btn-off:hover { background: rgba(239, 68, 68, 0.25); }
+  .btn-ai { background: rgba(56, 189, 248, 0.15); border-color: rgba(56, 189, 248, 0.4); color: #7dd3fc; }
+  .btn-ai:hover { background: rgba(56, 189, 248, 0.25); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(365px, 1fr)); gap: 18px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    padding: 18px; display: flex; flex-direction: column; gap: 12px;
+    transition: transform 0.15s ease, border-color 0.15s ease;
+  }
+  .card:hover { border-color: #3b4f6b; transform: translateY(-2px); }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px; font-size: 0.74rem; font-weight: 700;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; }
+  .on { background: rgba(34, 197, 94, 0.15); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.3); }
+  .on .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .off { background: rgba(239, 68, 68, 0.12); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.28); }
+  .off .dot { background: var(--red); }
+  .meta { font-size: 0.8rem; color: var(--muted); font-family: ui-monospace, monospace; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip {
+    font-size: 0.74rem; padding: 4px 9px; border-radius: 6px;
+    background: #0b1120; border: 1px solid var(--border); color: var(--muted);
+  }
+  .chip:hover { color: var(--text); border-color: var(--accent); }
+  .cmd-bar { display: flex; gap: 6px; }
+  .cmd-bar input { flex: 1; font-family: ui-monospace, monospace; font-size: 0.82rem; }
+  pre {
+    background: #050810; border: 1px solid #1e293b; padding: 10px 12px;
+    border-radius: 8px; overflow-x: auto; font-size: 0.78rem; max-height: 160px;
+    white-space: pre-wrap; margin: 0; color: #cbd5e1; font-family: ui-monospace, monospace;
+  }
+  /* Modal */
+  .modal-backdrop {
+    display: none; position: fixed; inset: 0; background: rgba(2, 6, 23, 0.8);
+    backdrop-filter: blur(4px); z-index: 50; place-items: center; padding: 20px;
+  }
+  .modal-backdrop.open { display: grid; }
+  .modal {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+    max-width: 760px; width: 100%; max-height: 85vh; overflow-y: auto; padding: 24px;
+  }
+  .modal h2 { margin-top: 0; color: var(--accent); }
+  .modal h3 { margin: 18px 0 6px; font-size: 1rem; color: #e2e8f0; }
+  .modal p, .modal li { font-size: 0.88rem; color: var(--muted); line-height: 1.55; }
+  .code-box {
+    background: #050810; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; font-family: ui-monospace, monospace; font-size: 0.8rem;
+    color: #7dd3fc; overflow-x: auto; margin: 6px 0;
+  }
 </style>
 </head>
 <body>
-  <h1>JFLanCont</h1>
+  <header>
+    <div class="brand">
+      <div class="logo">JF</div>
+      <div>
+        <h1>JFLanCont</h1>
+        <span>LAN Node &amp; AI Compute Controller</span>
+      </div>
+    </div>
+    <div class="nav-actions">
+      <button onclick="load()">↻ Refresh</button>
+      <button class="btn-ai" onclick="toggleDocs(true)">📘 Docs &amp; Setup Guide</button>
+    </div>
+  </header>
 
-  <form id="addForm" class="form-grid">
-    <input name="name" placeholder="PC Name (e.g. Gaming PC)" required>
-    <input name="ip" placeholder="IP (e.g. 192.168.1.55)" required>
-    <input name="mac" placeholder="MAC (AA:BB:CC:DD:EE:FF)" required>
-    <select name="os">
-      <option value="windows">Windows</option>
-      <option value="linux">Linux</option>
-    </select>
-    <input name="ssh_user" placeholder="SSH Username" required>
-    <input name="ssh_pass" type="password" placeholder="SSH Password" required>
-    <input name="ai_cmd" placeholder="Quick AI Cmd (e.g. ollama serve)">
-    <button type="submit" class="btn-ai">+ Add Computer</button>
-  </form>
+  <main>
+    <div class="stats" id="statsBar"></div>
 
-  <div id="devices" class="grid"></div>
+    <div class="panel">
+      <div class="panel-title">+ Register Network Node</div>
+      <form id="addForm" class="form-grid">
+        <input name="name" placeholder="Name (e.g. Desktop-RTX)" required>
+        <input name="ip" placeholder="IP (e.g. 192.168.1.55)" required>
+        <input name="mac" placeholder="MAC (AA:BB:CC:DD:EE:FF)" required>
+        <select name="os">
+          <option value="windows">Windows</option>
+          <option value="linux">Linux</option>
+        </select>
+        <input name="ssh_user" placeholder="SSH Username" required>
+        <input name="ssh_pass" type="password" placeholder="SSH Password" required>
+        <input name="ai_cmd" placeholder="Start AI Cmd (optional)">
+        <button type="submit" class="btn-primary">Add Node</button>
+      </form>
+    </div>
+
+    <div id="devices" class="grid"></div>
+  </main>
+
+  <!-- Built-in Documentation Modal -->
+  <div id="docsModal" class="modal-backdrop" onclick="if(event.target===this)toggleDocs(false)">
+    <div class="modal">
+      <div class="row">
+        <h2>📘 JFLanCont Setup &amp; API Docs</h2>
+        <button onclick="toggleDocs(false)">✕ Close</button>
+      </div>
+      <p><strong>Can Serverdog turn my PC on and off at will?</strong> Yes. Wake-on-LAN sends a Layer-2 magic packet over Ethernet to cold-boot your PC from S5 power-off, and SSH executes remote shutdown or AI startup commands.</p>
+
+      <h3>1. Prepare a Windows Target PC (PowerShell as Admin)</h3>
+      <div class="code-box">Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+Start-Service sshd
+Set-Service -Name sshd -StartupType Automatic</div>
+      <p>Also enable <strong>Wake on LAN / Power on by PCI-E</strong> in your motherboard BIOS, and enable <em>Allow this device to wake the computer</em> under your Ethernet adapter's Power Management tab in Device Manager.</p>
+
+      <h3>2. Recommended "Start AI" Command for Windows (Ollama)</h3>
+      <p>Set <code>OLLAMA_HOST=0.0.0.0</code> in Windows Environment Variables, then use this detached command so SSH returns immediately:</p>
+      <div class="code-box">powershell -Command "Start-Process ollama -ArgumentList 'serve' -WindowStyle Hidden"</div>
+
+      <h3>3. Control Nodes From Your Server AI (Open WebUI / Scripts)</h3>
+      <p>Any AI tool or script on your ZimaOS server can control registered nodes via HTTP POST using the <strong>Node ID</strong> shown on each card:</p>
+      <div class="code-box">POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/wake
+POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/shutdown
+POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/exec  {"command": "nvidia-smi"}</div>
+    </div>
+  </div>
 
 <script>
+function toggleDocs(open) {
+  document.getElementById('docsModal').classList.toggle('open', open);
+}
+
 async function load() {
   const res = await fetch('/api/devices');
   const list = await res.json();
+  const onlineCount = list.filter(d => d.online).length;
+  document.getElementById('statsBar').innerHTML = `
+    <div class="stat-pill"><strong>${list.length}</strong> Registered Nodes</div>
+    <div class="stat-pill"><strong style="color:#86efac">${onlineCount}</strong> Online</div>
+    <div class="stat-pill"><strong style="color:#fca5a5">${list.length - onlineCount}</strong> Offline</div>
+  `;
+
   const container = document.getElementById('devices');
   container.innerHTML = '';
   for (const d of list) {
+    const presets = d.os === 'windows'
+      ? [
+          ['GPU Status', 'nvidia-smi'],
+          ['Host Info', 'hostname && systeminfo | findstr /B /C:"OS Name"'],
+          ['Sleep PC', 'rundll32.exe powrprof.dll,SetSuspendState 0,1,0']
+        ]
+      : [
+          ['GPU Status', 'nvidia-smi'],
+          ['Uptime', 'uptime'],
+          ['Reboot', 'sudo -n reboot']
+        ];
+
     const card = document.createElement('div');
     card.className = 'card';
     card.innerHTML = `
       <div class="row">
-        <strong>${d.name}</strong>
-        <span class="badge ${d.online ? 'on' : 'off'}">${d.online ? 'ONLINE' : 'OFFLINE'}</span>
+        <div>
+          <strong style="font-size:1.05rem">${d.name}</strong>
+          <span style="font-size:0.72rem;color:#64748b;margin-left:6px">#${d.id}</span>
+        </div>
+        <span class="badge ${d.online ? 'on' : 'off'}"><span class="dot"></span>${d.online ? 'ONLINE' : 'OFFLINE'}</span>
       </div>
-      <div style="font-size:0.82rem;color:#94a3b8;margin:6px 0 12px;">
-        ${d.ip} &bull; ${d.mac} &bull; ${d.os.toUpperCase()}
-      </div>
+      <div class="meta">${d.ip} • ${d.mac} • ${d.os.toUpperCase()}</div>
       <div class="row">
-        <button class="btn-wake" onclick="action('${d.id}','wake')">Wake</button>
-        <button class="btn-off" onclick="action('${d.id}','shutdown')">Shut Down</button>
-        ${d.ai_cmd ? `<button class="btn-ai" onclick="runCmd('${d.id}', ${JSON.stringify(d.ai_cmd)})">Start AI</button>` : ''}
-        <button onclick="delDevice('${d.id}')">Remove</button>
+        <button class="btn-wake" onclick="action('${d.id}','wake')">⚡ Wake</button>
+        <button class="btn-off" onclick="action('${d.id}','shutdown')">⏻ Shut Down</button>
+        ${d.ai_cmd ? `<button class="btn-ai" onclick="runCmd('${d.id}',${JSON.stringify(d.ai_cmd)})">🤖 Start AI</button>` : ''}
+        <button onclick="delDevice('${d.id}')" title="Remove node">🗑</button>
+      </div>
+      <div class="chips">
+        ${presets.map(([label, cmd]) => `<button class="chip" onclick="runCmd('${d.id}', ${JSON.stringify(cmd)})">${label}</button>`).join('')}
       </div>
       <div class="cmd-bar">
-        <input id="cmd-${d.id}" placeholder="Send shell command...">
+        <input id="cmd-${d.id}" placeholder="Run command on ${d.name}..." onkeydown="if(event.key==='Enter')runCmd('${d.id}')">
         <button onclick="runCmd('${d.id}')">Run</button>
       </div>
       <pre id="out-${d.id}">Ready.</pre>
@@ -142,16 +311,19 @@ document.getElementById('addForm').onsubmit = async (e) => {
 
 async function action(id, type) {
   const out = document.getElementById('out-' + id);
-  out.textContent = 'Running ' + type + '...';
+  out.textContent = 'Executing ' + type + '...';
   const res = await fetch(`/api/devices/${id}/${type}`, { method: 'POST' });
-  out.textContent = JSON.stringify(await res.json(), null, 2);
+  const data = await res.json();
+  out.textContent = data.message || data.stdout || data.error || JSON.stringify(data, null, 2);
+  setTimeout(load, 2500);
 }
 
 async function runCmd(id, preset) {
   const out = document.getElementById('out-' + id);
-  const cmd = preset || document.getElementById('cmd-' + id).value;
+  const input = document.getElementById('cmd-' + id);
+  const cmd = preset || input.value;
   if (!cmd) return;
-  out.textContent = '> ' + cmd + '\\nRunning...';
+  out.textContent = '$ ' + cmd + '\\nRunning...';
   const res = await fetch(`/api/devices/${id}/exec`, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -175,7 +347,7 @@ setInterval(load, 15000);
 
 @app.route("/")
 def index():
-    return render_template_string(HTML)
+    return render_template_string(HTML, port=PORT)
 
 
 @app.route("/api/devices", methods=["GET"])
