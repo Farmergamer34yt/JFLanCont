@@ -10,6 +10,7 @@ import time
 import uuid
 from flask import Flask, Response, jsonify, render_template_string, request, send_file
 import paramiko
+import requests
 from wakeonlan import send_magic_packet
 
 app = Flask(__name__)
@@ -17,6 +18,8 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DATA_FILE = os.path.join(DATA_DIR, "devices.json")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 PORT = int(os.environ.get("PORT", 47291))
+HA_URL = os.environ.get("HA_URL", "").rstrip("/")
+HA_TOKEN = os.environ.get("HA_TOKEN", "")
 
 DATA_LOCK = threading.Lock()
 TERM_SESSIONS = {}
@@ -91,6 +94,46 @@ def probe_node(ip, port=22, timeout=0.8):
             return True, ms
     except OSError:
         return False, None
+
+
+def ha_switch(entity_id, action):
+    """Calls Home Assistant to turn_on or turn_off a smart plug."""
+    if not HA_URL or not HA_TOKEN:
+        raise ValueError("HA_URL and HA_TOKEN environment variables are not set.")
+    url = f"{HA_URL}/api/services/switch/{action}"
+    headers = {
+        "Authorization": f"Bearer {HA_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    resp = requests.post(url, headers=headers, json={"entity_id": entity_id}, timeout=10)
+    resp.raise_for_status()
+
+
+def wait_for_offline_then_cut_plug(device):
+    """Polls until the node stops responding on SSH, waits a safety buffer, then cuts the smart plug."""
+    entity_id = (device.get("ha_entity_id") or "").strip()
+    if not entity_id:
+        return
+    ip = device["ip"]
+    port = int(device.get("ssh_port", 22))
+    extra_delay = int(device.get("plug_cutoff_delay") or 15)
+    max_wait = 120  # seconds max to wait for OS shutdown
+
+    # Give the OS a moment to start shutting down
+    time.sleep(5)
+    deadline = time.time() + max_wait
+    while time.time() < deadline:
+        online, _ = probe_node(ip, port, timeout=1.0)
+        if not online:
+            break
+        time.sleep(3)
+
+    # Extra buffer after SSH drops so PSU/SD card finishes power-off cleanly
+    time.sleep(extra_delay)
+    try:
+        ha_switch(entity_id, "turn_off")
+    except Exception as e:
+        print(f"[JFLanCont] Failed to turn off {entity_id}: {e}")
 
 
 def get_ssh_client(device, timeout=8):
@@ -500,7 +543,7 @@ HTML = r"""<!DOCTYPE html>
           <div class="kpi-value" style="font-size:1.15rem;margin-top:4px">
             <button class="btn-wake" style="width:100%" onclick="wakeAll()">⚡ Wake All Nodes</button>
           </div>
-          <div class="kpi-sub">Sends WoL magic packets to all nodes</div>
+          <div class="kpi-sub">Sends WoL / Smart Plug wake to all nodes</div>
         </div>
       </div>
 
@@ -617,9 +660,9 @@ sudo systemctl enable --now ssh</div>
           <tbody>
             <tr><td><code>GET</code></td><td><code>/api/devices</code></td><td>List all nodes with live online status and TCP latency (ms).</td></tr>
             <tr><td><code>GET</code></td><td><code>/api/devices/&lt;ID&gt;/metrics</code></td><td>Fetch live CPU %, RAM, Disk %, and uptime via SSH.</td></tr>
-            <tr><td><code>POST</code></td><td><code>/api/devices/&lt;ID&gt;/wake</code></td><td>Send a Wake-on-LAN magic packet to the node's MAC address.</td></tr>
+            <tr><td><code>POST</code></td><td><code>/api/devices/&lt;ID&gt;/wake</code></td><td>Power on the node via WoL and/or Home Assistant Smart Plug.</td></tr>
             <tr><td><code>POST</code></td><td><code>/api/devices/&lt;ID&gt;/reboot</code></td><td>Reboot the target node over SSH.</td></tr>
-            <tr><td><code>POST</code></td><td><code>/api/devices/&lt;ID&gt;/shutdown</code></td><td>Power off the target node over SSH.</td></tr>
+            <tr><td><code>POST</code></td><td><code>/api/devices/&lt;ID&gt;/shutdown</code></td><td>Power off the target node over SSH (and cut Smart Plug once offline).</td></tr>
             <tr><td><code>POST</code></td><td><code>/api/devices/&lt;ID&gt;/exec</code></td><td>Run a command: <code>{"command": "uptime"}</code></td></tr>
           </tbody>
         </table>
@@ -705,12 +748,21 @@ curl -X POST http://127.0.0.1:{{ port }}/api/devices/&lt;NODE_ID&gt;/exec \
           <select name="os"><option value="windows">Windows</option><option value="linux">Linux</option></select>
         </div>
         <div class="field"><label>IP Address</label><input name="ip" placeholder="192.168.1.50" required></div>
-        <div class="field"><label>MAC Address</label><input name="mac" placeholder="AA:BB:CC:DD:EE:FF" required></div>
+        <div class="field"><label>MAC Address (for WoL)</label><input name="mac" placeholder="AA:BB:CC:DD:EE:FF"></div>
         <div class="field"><label>SSH Username</label><input name="ssh_user" placeholder="admin" required></div>
         <div class="field"><label>SSH Port</label><input name="ssh_port" type="number" value="22" required></div>
         <div class="field full"><label>SSH Password</label><input name="ssh_pass" type="password" id="nodePass" placeholder="Password (leave blank when editing to keep)"></div>
+        <div class="field"><label>Power-On Method</label>
+          <select name="power_method">
+            <option value="wol">Wake-on-LAN (WoL)</option>
+            <option value="smart_plug">Smart Plug (Home Assistant)</option>
+            <option value="both">Smart Plug + WoL</option>
+          </select>
+        </div>
+        <div class="field"><label>HA Smart Plug Entity ID (Optional)</label><input name="ha_entity_id" placeholder="switch.pc_plug"></div>
+        <div class="field"><label>Plug Cutoff Delay After Offline (sec)</label><input name="plug_cutoff_delay" type="number" value="15" min="5" max="120"></div>
         <div class="field"><label>Custom Action Label (Optional)</label><input name="custom_cmd_label" placeholder="e.g. Start Service"></div>
-        <div class="field"><label>Custom Action Command (Optional)</label><input name="custom_cmd" placeholder="e.g. docker compose up -d"></div>
+        <div class="field full"><label>Custom Action Command (Optional)</label><input name="custom_cmd" placeholder="e.g. docker compose up -d"></div>
         <div class="full" style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
           <button type="button" onclick="toggleModal('nodeModal',false)">Cancel</button>
           <button type="submit" class="btn-primary">Save Node</button>
@@ -1029,7 +1081,7 @@ function renderDevices() {
           <span class="dot"></span>${d.online ? `ONLINE • ${d.latency_ms}ms` : 'OFFLINE'}
         </span>
       </div>
-      <div class="meta">${esc(d.ip)}:${d.ssh_port || 22} • ${esc(d.mac)} • ${esc((d.os || 'linux').toUpperCase())}</div>
+      <div class="meta">${esc(d.ip)}:${d.ssh_port || 22}${d.mac ? ' • ' + esc(d.mac) : ''} • ${esc((d.os || 'linux').toUpperCase())}${d.ha_entity_id ? ' • 🔌 ' + esc(d.ha_entity_id) : ''}</div>
       <div class="metrics-box" id="metrics-${esc(d.id)}">
         <div class="metrics-footer" style="border:none;padding:0;margin:0">
           <span>${d.online ? 'Waiting for telemetry…' : 'Node offline — telemetry paused'}</span>
@@ -1172,8 +1224,8 @@ async function wakeAll() {
   for (const d of devicesCache) {
     await fetch(`/api/devices/${d.id}/wake`, { method: 'POST' });
   }
-  toast(`Magic packets sent to ${devicesCache.length} nodes`);
-  logEvent(`Wake-on-LAN broadcast sent to ${devicesCache.length} nodes`, 'ok');
+  toast(`Wake signals sent to ${devicesCache.length} nodes`);
+  logEvent(`Wake broadcast sent to ${devicesCache.length} nodes`, 'ok');
   setTimeout(() => loadDevices(true), 3000);
 }
 
@@ -1187,10 +1239,13 @@ function openNodeModal(editId) {
     f.id.value = d.id;
     f.name.value = d.name;
     f.ip.value = d.ip;
-    f.mac.value = d.mac;
+    f.mac.value = d.mac || '';
     f.os.value = d.os;
     f.ssh_user.value = d.ssh_user || '';
     f.ssh_port.value = d.ssh_port || 22;
+    f.power_method.value = d.power_method || 'wol';
+    f.ha_entity_id.value = d.ha_entity_id || '';
+    f.plug_cutoff_delay.value = d.plug_cutoff_delay || 15;
     f.custom_cmd_label.value = d.custom_cmd_label || '';
     f.custom_cmd.value = d.custom_cmd || d.ai_cmd || '';
     f.ssh_pass.required = false;
@@ -1198,6 +1253,8 @@ function openNodeModal(editId) {
     document.getElementById('nodeModalTitle').textContent = '+ Register Network Node';
     f.id.value = '';
     f.ssh_port.value = settingsCache.default_ssh_port || 22;
+    f.power_method.value = 'wol';
+    f.plug_cutoff_delay.value = 15;
     f.ssh_pass.required = true;
   }
   toggleModal('nodeModal', true);
@@ -1538,10 +1595,13 @@ def get_devices():
             "id": d["id"],
             "name": d["name"],
             "ip": d["ip"],
-            "mac": d["mac"],
+            "mac": d.get("mac", ""),
             "os": d.get("os", "linux"),
             "ssh_user": d.get("ssh_user", ""),
             "ssh_port": port,
+            "power_method": d.get("power_method", "wol"),
+            "ha_entity_id": d.get("ha_entity_id", ""),
+            "plug_cutoff_delay": int(d.get("plug_cutoff_delay") or 15),
             "custom_cmd_label": d.get("custom_cmd_label", ""),
             "custom_cmd": d.get("custom_cmd") or d.get("ai_cmd", ""),
             "online": online,
@@ -1569,6 +1629,7 @@ def add_device():
     devices = load_devices()
     data["id"] = str(uuid.uuid4())[:8]
     data["ssh_port"] = int(data.get("ssh_port") or 22)
+    data["plug_cutoff_delay"] = int(data.get("plug_cutoff_delay") or 15)
     devices.append(data)
     save_devices(devices)
     return jsonify({"ok": True, "id": data["id"]})
@@ -1580,11 +1641,13 @@ def update_device(dev_id):
     devices = load_devices()
     for d in devices:
         if d["id"] == dev_id:
-            for k in ("name", "ip", "mac", "os", "ssh_user", "custom_cmd", "custom_cmd_label"):
+            for k in ("name", "ip", "mac", "os", "ssh_user", "power_method", "ha_entity_id", "custom_cmd", "custom_cmd_label"):
                 if k in data:
                     d[k] = data[k]
             if data.get("ssh_port"):
                 d["ssh_port"] = int(data["ssh_port"])
+            if data.get("plug_cutoff_delay"):
+                d["plug_cutoff_delay"] = int(data["plug_cutoff_delay"])
             if data.get("ssh_pass"):
                 d["ssh_pass"] = data["ssh_pass"]
             save_devices(devices)
@@ -1603,14 +1666,33 @@ def wake_device(dev_id):
     device = next((d for d in load_devices() if d["id"] == dev_id), None)
     if not device:
         return jsonify({"ok": False, "error": "Device not found"}), 404
-    mac = (device.get("mac") or "").strip()
-    if not re.match(r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$", mac):
-        return jsonify({"ok": False, "error": f"Invalid MAC address: {mac}"}), 400
-    try:
-        send_magic_packet(mac)
-        return jsonify({"ok": True, "message": f"Magic packet sent to {mac}"})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
+
+    method = device.get("power_method", "wol")
+    messages = []
+
+    if method in ("smart_plug", "both"):
+        entity_id = (device.get("ha_entity_id") or "").strip()
+        if not entity_id:
+            return jsonify({"ok": False, "error": "Missing HA Smart Plug Entity ID"}), 400
+        try:
+            ha_switch(entity_id, "turn_on")
+            messages.append(f"Smart plug {entity_id} turned ON")
+        except Exception as e:
+            return jsonify({"ok": False, "error": f"Home Assistant error: {e}"}), 500
+
+    if method in ("wol", "both"):
+        mac = (device.get("mac") or "").strip()
+        if not re.match(r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$", mac):
+            return jsonify({"ok": False, "error": f"Invalid MAC address: {mac}"}), 400
+        try:
+            if method == "both":
+                time.sleep(3)
+            send_magic_packet(mac)
+            messages.append(f"WoL magic packet sent to {mac}")
+        except Exception as e:
+            return jsonify({"ok": False, "error": str(e)}), 500
+
+    return jsonify({"ok": True, "message": " • ".join(messages)})
 
 
 @app.route("/api/devices/<dev_id>/reboot", methods=["POST"])
@@ -1627,8 +1709,22 @@ def shutdown_device(dev_id):
     device = next((d for d in load_devices() if d["id"] == dev_id), None)
     if not device:
         return jsonify({"ok": False, "error": "Device not found"}), 404
+
     cmd = "shutdown /s /t 0" if device.get("os") == "windows" else "sudo -n shutdown -h now"
-    return jsonify(run_ssh(device, cmd))
+    res = run_ssh(device, cmd)
+    if not res["ok"]:
+        return jsonify(res), 500
+
+    entity_id = (device.get("ha_entity_id") or "").strip()
+    if entity_id:
+        threading.Thread(target=wait_for_offline_then_cut_plug, args=(device,), daemon=True).start()
+        delay = int(device.get("plug_cutoff_delay") or 15)
+        return jsonify({
+            "ok": True,
+            "message": f"Shutdown sent. Waiting for node to go offline (+{delay}s buffer) before turning off {entity_id}."
+        })
+
+    return jsonify({"ok": True, "message": "Shutdown command sent via SSH."})
 
 
 @app.route("/api/devices/<dev_id>/exec", methods=["POST"])
