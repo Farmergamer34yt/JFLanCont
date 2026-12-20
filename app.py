@@ -236,6 +236,7 @@ HTML = r"""<!DOCTYPE html>
     display: flex;
     flex-direction: column;
     -webkit-font-smoothing: antialiased;
+    x-overflow: none;
   }
 
   /* Header */
