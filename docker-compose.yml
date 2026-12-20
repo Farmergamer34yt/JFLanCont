@@ -7,6 +7,8 @@ services:
     restart: unless-stopped
     environment:
       - PORT=47291
+      - HA_URL=http://<YOUR_ZIMAOS_IP>:8123
+      - HA_TOKEN=<YOUR_HOME_ASSISTANT_LONG_LIVED_TOKEN>
     volumes:
       - type: bind
         source: /DATA/AppData/jflancont/data
@@ -16,6 +18,12 @@ services:
         - container: PORT
           description:
             en_us: Web UI Port
+        - container: HA_URL
+          description:
+            en_us: Home Assistant URL (e.g. http://192.168.1.10:8123)
+        - container: HA_TOKEN
+          description:
+            en_us: Home Assistant Long-Lived Access Token
       volumes:
         - container: /data
           description:
