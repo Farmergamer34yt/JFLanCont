@@ -1,3 +1,4 @@
 flask==3.1.0
 paramiko==3.5.1
 wakeonlan==3.1.0
+requests==2.32.3
