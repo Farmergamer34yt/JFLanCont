@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>JFLanCont</title>
+<meta name="theme-color" content="#070b14">
+<link rel="icon" href="/static/icon-192.png">
+<link rel="apple-touch-icon" href="/static/icon-192.png">
+<link rel="manifest" href="/manifest.json">
+<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/vendor/xterm-6.0.0.css">
+<script defer src="/static/app.js"></script>
+</head>
+<body>  <header>
+    <div class="brand">
+      <div class="logo"><img src="/static/icon-192.png" alt=""></div>
+      <div>
+        <h1>JFLanCont</h1>
+        <span>Wake, watch and control your PCs</span>
+      </div>
+    </div>
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab('nodes', this)">Dashboard</button>
+      <button class="tab-btn" onclick="switchTab('terminal', this)">Live Terminal</button>
+      <button class="tab-btn" onclick="switchTab('docs', this)">Setup &amp; Docs</button>
+      <button class="tab-btn" onclick="switchTab('settings', this)">Settings</button>
+    </div>
+    <div class="nav-actions">
+      <button onclick="refreshAll(true)" title="Refresh status & telemetry">Refresh</button>
+      <button class="btn-primary" onclick="openNodeModal()">Add PC</button>
+    </div>
+  </header>
+
+  <div id="linkState" role="status">Connection to JFLanCont lost. Reconnecting.</div>
+
+  <main>
+    <!-- ==================== VIEW 1: NODES DASHBOARD ==================== -->
+    <section id="view-nodes" class="view active">
+      <div class="telemetry-strip">
+        <div class="kpi-card">
+          <div class="kpi-label"><span>PCs online</span><span class="badge on" id="kpiHealthBadge"><span class="dot"></span>LIVE</span></div>
+          <div class="kpi-value"><span id="kpiOnline">0</span><span style="font-size:0.9rem;color:var(--muted)">/ <span id="kpiTotal">0</span> online</span></div>
+          <div class="kpi-sub" id="kpiOfflineText"></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Server to PCs</span><span id="kpiLatencyRange" style="font-family:monospace"></span></div>
+          <div class="kpi-value"><span id="kpiAvgLatency">—</span><span style="font-size:0.85rem;color:var(--muted)">ms</span></div>
+          <svg class="sparkline" id="latencySpark" viewBox="0 0 160 28" preserveAspectRatio="none"></svg>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>You to server</span></div>
+          <div class="kpi-value"><span id="kpiRtt">—</span><span style="font-size:0.85rem;color:var(--muted)">ms</span></div>
+          <div class="kpi-sub">Round trip while a terminal is open</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>All PCs</span></div>
+          <div class="kpi-value" style="font-size:1.15rem;margin-top:4px">
+            <button class="btn-wake" style="width:100%" onclick="wakeAll()">Wake all</button>
+          </div>
+          <div class="kpi-sub">Sends a wake signal to every PC that is off</div>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <input id="nodeSearch" placeholder="Filter by name, IP, or OS..." aria-label="Filter PCs" oninput="renderDevices()" style="width:250px;max-width:100%">
+          <select id="statusFilter" aria-label="Show" onchange="renderDevices()">
+            <option value="all">All Status</option>
+            <option value="online">Online Only</option>
+            <option value="offline">Offline Only</option>
+          </select>
+        </div>
+        <div class="toolbar-right">
+        </div>
+      </div>
+
+      <div id="devices" class="grid"></div>
+
+      <div class="activity-panel">
+        <div class="row">
+          <strong style="font-size:0.84rem;color:var(--accent)">Activity</strong>
+          <button class="chip" onclick="clearActivityLog()">Clear</button>
+        </div>
+        <div id="activityLog" class="activity-log"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: LIVE PTY TERMINAL ==================== -->
+    <section id="view-terminal" class="view">
+      <div class="term-shell">
+        <div class="row">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <select id="termNodeSelect" style="min-width:230px"></select>
+            <button class="btn-primary" onclick="connectSelectedTerminal()">Connect SSH</button>
+            <button class="btn-off" onclick="disconnectTerminal()">Disconnect</button>
+            <span id="termStatus" class="badge off"><span class="dot"></span>IDLE</span>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <button class="btn-accent" onclick="pasteToTerminal()" title="Paste from clipboard">Paste</button>
+            <button class="chip" onclick="sendTermRaw('\x03')">Ctrl+C</button>
+            <button class="chip" onclick="sendTermRaw('\x0c')">Clear</button>
+            <button class="chip" onclick="adjustFont(-1)">A-</button>
+            <button class="chip" onclick="adjustFont(1)">A+</button>
+          </div>
+        </div>
+        <div class="term-toolbar" id="termSnippets"></div>
+        <div id="xtermContainer" title="Tip: Highlight to copy. Ctrl+V, Right-Click, or Paste button to paste."></div>
+        <div class="term-keys" id="termKeys" aria-label="Extra keys"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: SETUP GUIDE & DOCS ==================== -->
+    <section id="view-docs" class="view">
+      <div class="panel">
+        <h2>1. Windows Target Setup (OpenSSH Server)</h2>
+        <p>Run the following commands once in <strong>PowerShell (Administrator)</strong> on any Windows 10/11 node to enable SSH access, live telemetry, and remote power control:</p>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <div class="code-box">Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+Start-Service sshd
+Set-Service -Name sshd -StartupType Automatic
+New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -DisplayName "OpenSSH Server (sshd)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22</div>
+        </div>
+        <h3>Optional: Set PowerShell as Default SSH Shell</h3>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <div class="code-box">New-ItemProperty -Path "HKLM:\SOFTWARE\OpenSSH" -Name DefaultShell -Value "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -PropertyType String -Force</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>2. Linux Target Setup (OpenSSH + Passwordless Shutdown)</h2>
+        <p>Install and enable OpenSSH on Debian/Ubuntu-based hosts:</p>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <div class="code-box">sudo apt update &amp;&amp; sudo apt install -y openssh-server ethtool
+sudo systemctl enable --now ssh</div>
+        </div>
+        <h3>Allow Remote Shutdown &amp; Reboot Without Password Prompt</h3>
+        <p>JFLanCont runs <code>sudo -n shutdown -h now</code> and <code>sudo -n reboot</code>. Grant your SSH user permission via <code>sudo visudo</code>:</p>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <div class="code-box">your_username ALL=(ALL) NOPASSWD: /sbin/shutdown, /sbin/reboot</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>3. Wake-on-LAN (WoL) Configuration</h2>
+        <ul>
+          <li><strong>BIOS / UEFI:</strong> Enable <em>Wake on LAN</em> / <em>Power on by PCI-E</em> and disable <em>ErP Ready</em> (ErP cuts standby NIC power).</li>
+          <li><strong>Windows:</strong> Open <em>Device Manager</em> → Network Adapters → your NIC → <em>Power Management</em> → check <strong>Allow this device to wake the computer</strong> and <strong>Only allow a magic packet</strong>. Also disable <em>Fast Startup</em> in Control Panel → Power Options.</li>
+          <li><strong>Linux:</strong> Enable WoL on your interface (e.g., <code>eth0</code>) with <code>sudo ethtool -s eth0 wol g</code>.</li>
+          <li><strong>Docker Note:</strong> If running JFLanCont inside Docker, use <code>network_mode: host</code> so UDP broadcast magic packets reach your LAN subnet.</li>
+        </ul>
+      </div>
+
+      <div class="panel">
+        <h2>4. Terminal tips</h2>
+        <p>A terminal keeps running for 10 minutes if you reload the page or lose your connection, and picks up where it left off.</p>
+        <p><strong>Terminal Copy/Paste:</strong> Highlighting text inside the live terminal copies it automatically. Use <code>Ctrl+V</code>, right-click, or the <strong>Paste</strong> button to paste commands.</p>
+      </div>
+
+      <div class="panel">
+        <h2>5. REST API Reference</h2>
+        <p>Automate any registered node from scripts, Home Assistant, or cron using its 8-character <strong>Node ID</strong>. Make a token under <strong>Settings</strong> first and send it with every request:</p>
+        <table class="docs-table">
+          <thead><tr><th>Method</th><th>Endpoint</th><th>Description</th></tr></thead>
+          <tbody>
+            <tr><td><code>GET</code></td><td><code>/api/devices</code></td><td>List all nodes with live online status and TCP latency (ms).</td></tr>
+            <tr><td><code>GET</code></td><td><code>/api/devices/&lt;ID&gt;/metrics</code></td><td>Fetch live CPU %, RAM, Disk %, and uptime via SSH.</td></tr>
+            <tr><td><code>POST</code></td><td><code>/api/devices/&lt;ID&gt;/wake</code></td><td>Power on the node via WoL and/or Home Assistant Smart Plug.</td></tr>
+            <tr><td><code>POST</code></td><td><code>/api/devices/&lt;ID&gt;/reboot</code></td><td>Reboot the target node over SSH.</td></tr>
+            <tr><td><code>POST</code></td><td><code>/api/devices/&lt;ID&gt;/shutdown</code></td><td>Power off the target node over SSH (and cut Smart Plug once offline).</td></tr>
+            <tr><td><code>POST</code></td><td><code>/api/devices/&lt;ID&gt;/exec</code></td><td>Run a command: <code>{"command": "uptime"}</code></td></tr>
+          </tbody>
+        </table>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <div class="code-box">curl -X POST -H "Authorization: Bearer YOUR_TOKEN" http://SERVER_IP:PORT/api/devices/NODE_ID/wake
+curl -X POST -H "Authorization: Bearer YOUR_TOKEN" -H "Content-Type: application/json" \
+  -d '{"command": "hostname"}' http://SERVER_IP:PORT/api/devices/NODE_ID/exec</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 4: SETTINGS ==================== -->
+    <section id="view-settings" class="view">
+      <div class="panel">
+        <h2>General &amp; Polling Preferences</h2>
+        <div class="settings-grid">
+          <div class="field">
+            <label>Status Auto-Refresh (seconds)</label>
+            <input type="number" id="setRefresh" min="5" max="300">
+          </div>
+          <div class="field">
+            <label>Telemetry Poll Interval (seconds)</label>
+            <input type="number" id="setMetrics" min="10" max="600">
+          </div>
+          <div class="field">
+            <label>Default SSH Port</label>
+            <input type="number" id="setSshPort" min="1" max="65535">
+          </div>
+          <div class="field">
+            <label>Terminal Font Size (px)</label>
+            <input type="number" id="setFontSize" min="10" max="24">
+          </div>
+        </div>
+        <div style="margin-top:14px">
+          <button class="btn-primary" onclick="saveGeneralSettings()">Save Preferences</button>
+        </div>
+      </div>
+
+      <div class="panel" id="securityPanel">
+        <h2>Password &amp; API access</h2>
+        <form id="passwordForm" class="settings-grid" style="align-items:end">
+          <div class="field"><label for="curPass">Current password</label><input type="password" id="curPass" autocomplete="current-password" required></div>
+          <div class="field"><label for="newPass">New password (8 or more characters)</label><input type="password" id="newPass" autocomplete="new-password" minlength="8" required></div>
+          <div><button class="btn-primary" type="submit">Change password</button> <button type="button" onclick="signOut()">Sign out</button></div>
+        </form>
+        <h3>API token</h3>
+        <p>Scripts and Home Assistant need this token to control your PCs. Making a new one stops the old one working.</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap"><button onclick="makeToken()">Make a new token</button><button class="btn-off" id="revokeBtn" onclick="revokeToken()">Remove token</button></div>
+        <div id="tokenOut" class="token" style="margin-top:10px" hidden></div>
+      </div>
+
+      <div class="panel">
+        <h2>Custom Quick-Command Snippets</h2>
+        <p><strong>Fill-In</strong> snippets insert a command prefix into the input bar or terminal without pressing Enter. <strong>Instant Run</strong> snippets execute immediately.</p>
+        <div class="settings-grid" style="margin-bottom:12px">
+          <input id="snipLabel" placeholder="Label (e.g. Restart Docker)">
+          <input id="snipCmd" placeholder="Command (e.g. sudo systemctl restart docker)">
+          <select id="snipMode">
+            <option value="fill">Fill-In (Type for me)</option>
+            <option value="run">Instant Run</option>
+          </select>
+          <select id="snipOs">
+            <option value="all">All OS</option>
+            <option value="windows">Windows Only</option>
+            <option value="linux">Linux Only</option>
+          </select>
+        </div>
+        <button class="btn-accent" onclick="addSnippet()" style="margin-bottom:14px">Add snippet</button>
+        <div id="snippetsList"></div>
+      </div>
+
+      <div class="panel">
+        <h2>Backup &amp; Restore</h2>
+        <p>The backup file contains your SSH passwords. Keep it somewhere private.</p>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+          <button class="btn-accent" onclick="window.open('/api/backup/export','_blank')">Export backup</button>
+          <input type="file" id="importFile" accept=".json">
+          <button onclick="importBackup()">Import backup</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Add / Edit Node Modal -->
+  <div id="nodeModal" class="modal-backdrop" onclick="if(event.target===this)toggleModal('nodeModal',false)">
+    <div class="modal">
+      <div class="row">
+        <h2 id="nodeModalTitle" style="margin:0;color:var(--accent)">+ Register Network Node</h2>
+        <button onclick="toggleModal('nodeModal',false)">Close</button>
+      </div>
+      <form id="nodeForm" class="modal-grid">
+        <input type="hidden" name="id" id="nodeId">
+        <div class="field"><label>Name</label><input name="name" placeholder="Workstation-01" required></div>
+        <div class="field"><label>OS</label>
+          <select name="os"><option value="windows">Windows</option><option value="linux">Linux</option></select>
+        </div>
+        <div class="field"><label>IP Address</label><input name="ip" placeholder="192.168.1.50" required></div>
+        <div class="field"><label>MAC Address (for WoL)</label><input name="mac" placeholder="AA:BB:CC:DD:EE:FF"></div>
+        <div class="field"><label>SSH Username</label><input name="ssh_user" placeholder="admin" required></div>
+        <div class="field"><label>SSH Port</label><input name="ssh_port" type="number" value="22" required></div>
+        <div class="field full"><label>SSH Password</label><input name="ssh_pass" type="password" id="nodePass" placeholder="Password (leave blank when editing to keep)"></div>
+        <div class="field"><label>Power-On Method</label>
+          <select name="power_method">
+            <option value="wol">Wake-on-LAN (WoL)</option>
+            <option value="smart_plug">Smart Plug (Home Assistant)</option>
+            <option value="both">Smart Plug + WoL</option>
+          </select>
+        </div>
+        <div class="field"><label>HA Smart Plug Entity ID (Optional)</label><input name="ha_entity_id" placeholder="switch.pc_plug"></div>
+        <div class="field"><label>Plug Cutoff Delay After Offline (sec)</label><input name="plug_cutoff_delay" type="number" value="15" min="5" max="120"></div>
+        <div class="field"><label>Custom Action Label (Optional)</label><input name="custom_cmd_label" placeholder="e.g. Start Service"></div>
+        <div class="field full"><label>Custom Action Command (Optional)</label><input name="custom_cmd" placeholder="e.g. docker compose up -d"></div>
+        <label class="full" id="trustRow" style="display:flex;gap:8px;align-items:center;font-size:0.82rem;color:var(--muted)"><input type="checkbox" name="forget_identity" value="1"> Trust its new identity (only after reinstalling this PC)</label>
+        <div class="full" style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
+          <button type="button" onclick="toggleModal('nodeModal',false)">Cancel</button>
+          <button type="submit" class="btn-primary">Save Node</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- SFTP Modal -->
+  <div id="sftpModal" class="modal-backdrop" onclick="if(event.target===this)toggleModal('sftpModal',false)">
+    <div class="modal">
+      <div class="row" style="margin-bottom:12px">
+        <h2 id="sftpTitle" style="margin:0;color:var(--accent)">Files</h2>
+        <button onclick="toggleModal('sftpModal',false)">Close</button>
+      </div>
+      <form class="cmd-bar" id="pathForm" style="margin-bottom:8px">
+        <button type="button" onclick="goUp()" title="Parent folder">Up</button>
+        <input id="sftpPath" aria-label="Folder on the PC">
+        <button type="submit">Go</button>
+      </form>
+      <div class="files" id="sftpFiles"></div>
+      <div class="row" style="margin-top:12px">
+        <label class="btn-primary" style="border-radius:8px;padding:9px 14px;font-size:0.83rem;font-weight:600;cursor:pointer">Upload to this folder<input type="file" id="sftpFile" multiple hidden></label>
+        <span id="sftpOut" class="meta" role="status"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Manual Paste Fallback Modal -->
+  <div id="pasteModal" class="modal-backdrop" onclick="if(event.target===this)toggleModal('pasteModal',false)">
+    <div class="modal">
+      <div class="row" style="margin-bottom:10px">
+        <h2 style="margin:0;color:var(--accent)">Paste into terminal</h2>
+        <button onclick="toggleModal('pasteModal',false)">Close</button>
+      </div>
+      <p style="margin-top:0;font-size:0.84rem;color:var(--muted)">Press <code>Ctrl+V</code> inside the box below, then click <strong>Send to Terminal</strong>:</p>
+      <textarea id="manualPasteBox" rows="4" style="width:100%;font-family:ui-monospace,monospace" placeholder="Paste your command here..."></textarea>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+        <button onclick="toggleModal('pasteModal',false)">Cancel</button>
+        <button class="btn-primary" onclick="submitManualPaste()">Send to Terminal</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast"></div>
+
+  <div id="gate"><form id="gateForm">
+    <img src="/static/icon-192.png" alt="" width="48" height="48" style="border-radius:11px">
+    <h1 id="gateTitle"></h1>
+    <p id="gateText"></p>
+    <input type="password" id="gatePass" aria-label="Password" required>
+    <p class="bad" id="gateError" role="alert"></p>
+    <button class="btn-primary" type="submit" id="gateBtn"></button>
+  </form></div>
+</body>
+</html>
